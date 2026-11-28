@@ -18,11 +18,13 @@ static BOOL BCVIsRussian(void) {
     return [lang hasPrefix: @"ru"];
 }
 
-// Tuning knobs for the panel look. The panel is a blurred, slightly dark
-// material (like the system menus) with a light dark-tint on top of it:
-// a bit on the header/footer bars, a bit more behind the list.
-static const CGFloat kBarDimAlpha = 0.08;
-static const CGFloat kListDimAlpha = 0.20;
+// Tuning knobs for the look. Control Center already blurs the wallpaper behind
+// a module, so the panel and the tile are just translucent black layers on
+// top of that backdrop (the module draws its own platter, like system menus).
+static const CGFloat kBarDimAlpha = 0.55;    // header / footer bars
+static const CGFloat kListDimAlpha = 0.68;   // behind the list rows
+static const CGFloat kTileDimAlpha = 0.60;   // collapsed tile, not pressed
+static const CGFloat kTileCornerRadius = 22.0;
 
 static UIColor *BCVBarColor(void) {
     return [UIColor colorWithWhite: 0.0 alpha: kBarDimAlpha];
@@ -48,9 +50,7 @@ static CGFloat BCVHairline(void) {
 - (void)bcv_endPress;
 @end
 
-@implementation BCVTileView {
-    NSUInteger _pressToken;
-}
+@implementation BCVTileView
 
 - (void)bcv_setPressed:(BOOL)pressed {
     if (_pressed == pressed) {
@@ -64,15 +64,7 @@ static CGFloat BCVHairline(void) {
 
 - (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     [super touchesBegan: touches withEvent: event];
-    NSUInteger token = ++_pressToken;
-    __weak BCVTileView *weakSelf = self;
-    // Small delay so a quick tap does not flash the pressed colour.
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.12 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        BCVTileView *strongSelf = weakSelf;
-        if (strongSelf && strongSelf->_pressToken == token) {
-            [strongSelf bcv_setPressed: YES];
-        }
-    });
+    [self bcv_setPressed: YES];
 }
 
 - (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
@@ -86,7 +78,6 @@ static CGFloat BCVHairline(void) {
 }
 
 - (void)bcv_endPress {
-    _pressToken++;
     [self bcv_setPressed: NO];
 }
 
@@ -114,7 +105,7 @@ static CGFloat BCVHairline(void) {
     self.view = [[UIView alloc] init];
     self.view.backgroundColor = [UIColor clearColor];
 
-    _providesOwnPlatter = NO;
+    _providesOwnPlatter = YES;
     _preferredExpandedContentWidth = [UIScreen mainScreen].bounds.size.width * 0.856;
     _preferredExpandedContentHeight = kHeaderHeight + kRowHeight + kFooterHeight;
 
@@ -130,7 +121,7 @@ static CGFloat BCVHairline(void) {
     self.tileBackgroundView.pressHandler = ^(BOOL pressed) {
         [weakSelf bcv_applyTilePressed: pressed];
     };
-    self.tileBackgroundView.layer.cornerRadius = 16;
+    self.tileBackgroundView.layer.cornerRadius = kTileCornerRadius;
     self.tileBackgroundView.layer.cornerCurve = kCACornerCurveContinuous;
     [self.view addSubview: self.tileBackgroundView];
 
@@ -197,14 +188,6 @@ static CGFloat BCVHairline(void) {
         [container.bottomAnchor constraintEqualToAnchor: self.view.bottomAnchor],
     ]];
 
-    // Dark blurred backdrop for the list area (header and footer sit on top
-    // of it with a nearly opaque dark bar, like the system menus).
-    UIVisualEffectView *blur = [[UIVisualEffectView alloc]
-        initWithEffect: [UIBlurEffect effectWithStyle: UIBlurEffectStyleSystemUltraThinMaterialDark]];
-    blur.translatesAutoresizingMaskIntoConstraints = NO;
-    blur.userInteractionEnabled = NO;
-    [container addSubview: blur];
-
     // Header: globe + title, centered.
     UIView *header = [[UIView alloc] init];
     header.translatesAutoresizingMaskIntoConstraints = NO;
@@ -262,11 +245,6 @@ static CGFloat BCVHairline(void) {
     [self.rowScrollView addSubview: self.rowStack];
 
     [NSLayoutConstraint activateConstraints: @[
-        [blur.leadingAnchor constraintEqualToAnchor: container.leadingAnchor],
-        [blur.trailingAnchor constraintEqualToAnchor: container.trailingAnchor],
-        [blur.topAnchor constraintEqualToAnchor: container.topAnchor],
-        [blur.bottomAnchor constraintEqualToAnchor: container.bottomAnchor],
-
         [header.leadingAnchor constraintEqualToAnchor: container.leadingAnchor],
         [header.trailingAnchor constraintEqualToAnchor: container.trailingAnchor],
         [header.topAnchor constraintEqualToAnchor: container.topAnchor],
@@ -311,7 +289,7 @@ static CGFloat BCVHairline(void) {
     // Same look whether or not a VPN is on: the tile never turns green.
     return self.tileBackgroundView.pressed
         ? BCVPressedTileColor()
-        : [[UIColor labelColor] colorWithAlphaComponent: 0.12];
+        : [UIColor colorWithWhite: 0.0 alpha: kTileDimAlpha];
 }
 
 - (void)refreshCollapsedAppearance {
@@ -320,9 +298,12 @@ static CGFloat BCVHairline(void) {
 }
 
 - (void)bcv_applyTilePressed:(BOOL)pressed {
-    [UIView animateWithDuration: 0.12 animations: ^{
+    [UIView animateWithDuration: (pressed ? 0.14 : 0.08)
+                          delay: 0
+                        options: UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionAllowUserInteraction | UIViewAnimationOptionBeginFromCurrentState
+                     animations: ^{
         self.tileBackgroundView.backgroundColor = [self bcv_tileColor];
-    }];
+    } completion: nil];
 }
 
 - (void)bcv_tileTapped {
@@ -461,11 +442,25 @@ static CGFloat BCVHairline(void) {
 - (void)bcv_openVPNSettings {
     NSURL *url = [NSURL URLWithString: @"prefs:root=VPN"];
 
-    // Asynchronous on purpose: calling LaunchServices synchronously from
-    // SpringBoard's main thread can deadlock. Opening Settings also closes
-    // Control Center by itself.
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.05 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        [[UIApplication sharedApplication] openURL: url options: @{} completionHandler: nil];
+    // LaunchServices must NOT be called synchronously from SpringBoard's main
+    // thread (that froze the device), so the call goes through a background
+    // queue; plain UIApplication openURL: is the fallback.
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        BOOL opened = NO;
+        Class workspaceClass = NSClassFromString(@"LSApplicationWorkspace");
+        SEL defaultSel = NSSelectorFromString(@"defaultWorkspace");
+        SEL openSel = NSSelectorFromString(@"openSensitiveURL:withOptions:");
+        if (workspaceClass && [workspaceClass respondsToSelector: defaultSel]) {
+            id workspace = ((id (*)(id, SEL))objc_msgSend)(workspaceClass, defaultSel);
+            if ([workspace respondsToSelector: openSel]) {
+                opened = ((BOOL (*)(id, SEL, id, id))objc_msgSend)(workspace, openSel, url, nil);
+            }
+        }
+        if (!opened) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [[UIApplication sharedApplication] openURL: url options: @{} completionHandler: nil];
+            });
+        }
     });
 }
 
@@ -478,20 +473,12 @@ static CGFloat BCVHairline(void) {
     NSInteger rowCount = MAX((NSInteger) entries.count, 1);
     CGFloat height = kHeaderHeight + (rowCount * kRowHeight) + kFooterHeight;
     _preferredExpandedContentHeight = MIN(height, kMaxExpandedHeight);
-
-    // The expanded menu draws its own dark panel, like the system menus.
-    _providesOwnPlatter = YES;
     return YES;
 }
 
 - (void)willTransitionToExpandedContentMode:(BOOL)willTransition {
     self.expanded = willTransition;
     [self.tileBackgroundView bcv_endPress];
-
-    if (!willTransition) {
-        // Hand the platter back to Control Center as soon as we collapse.
-        _providesOwnPlatter = NO;
-    }
 
     if (willTransition) {
         [self bcv_rebuildExpandedRows];
@@ -506,7 +493,6 @@ static CGFloat BCVHairline(void) {
 
 - (void)didTransitionToExpandedContentMode:(BOOL)didTransition {
     if (!didTransition) {
-        _providesOwnPlatter = NO;
         [self.tileBackgroundView bcv_endPress];
         self.tileBackgroundView.alpha = 1.0;
         self.expandedContainer.alpha = 0.0;
