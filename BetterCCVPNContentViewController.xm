@@ -1,20 +1,44 @@
 #import "BetterCCVPNContentViewController.h"
 #import "VPNStore.h"
 #import <objc/runtime.h>
+#import <objc/message.h>
 
-static const CGFloat kRowHeight = 44.0;
-static const CGFloat kExpandedPadding = 16.0;
-static const CGFloat kTitleHeight = 28.0;
-static const CGFloat kMaxExpandedHeight = 420.0;
+// Layout metrics measured from the system Wi-Fi menu in Control Center.
+static const CGFloat kHeaderHeight = 97.0;
+static const CGFloat kRowHeight = 52.0;
+static const CGFloat kFooterHeight = 52.0;
+static const CGFloat kPanelCornerRadius = 38.0;
+static const CGFloat kRowTextInset = 45.0;   // where the row title starts
+static const CGFloat kMaxExpandedHeight = 440.0;
 
 static const void *kBCVRowEntryKey = &kBCVRowEntryKey;
+
+static BOOL BCVIsRussian(void) {
+    NSString *lang = [NSLocale preferredLanguages].firstObject;
+    return [lang hasPrefix: @"ru"];
+}
+
+static UIColor *BCVBarColor(void) {
+    return [UIColor colorWithWhite: 0.06 alpha: 0.94];
+}
+
+static UIColor *BCVSeparatorColor(void) {
+    return [UIColor colorWithWhite: 1.0 alpha: 0.16];
+}
+
+static CGFloat BCVHairline(void) {
+    return 1.0 / [UIScreen mainScreen].scale;
+}
 
 @interface BetterCCVPNContentViewController ()
 @property (nonatomic, strong) UIView *tileBackgroundView;
 @property (nonatomic, strong) UIImageView *glyphView;
 @property (nonatomic, strong) UIView *expandedContainer;
 @property (nonatomic, strong) UILabel *expandedTitleLabel;
+@property (nonatomic, strong) UIImageView *headerGlyphView;
+@property (nonatomic, strong) UIScrollView *rowScrollView;
 @property (nonatomic, strong) UIStackView *rowStack;
+@property (nonatomic, strong) UIButton *footerButton;
 @property (nonatomic, assign) BOOL expanded;
 @end
 
@@ -30,7 +54,7 @@ static const void *kBCVRowEntryKey = &kBCVRowEntryKey;
 
     _providesOwnPlatter = NO;
     _preferredExpandedContentWidth = [UIScreen mainScreen].bounds.size.width * 0.856;
-    _preferredExpandedContentHeight = kTitleHeight + kRowHeight + kExpandedPadding * 2;
+    _preferredExpandedContentHeight = kHeaderHeight + kRowHeight + kFooterHeight;
 
     [self bcv_buildCollapsedContent];
     [self bcv_buildExpandedContent];
@@ -70,48 +94,166 @@ static const void *kBCVRowEntryKey = &kBCVRowEntryKey;
     [self refreshCollapsedAppearance];
 }
 
+- (UIView *)bcv_makeSeparator {
+    UIView *line = [[UIView alloc] init];
+    line.translatesAutoresizingMaskIntoConstraints = NO;
+    line.backgroundColor = BCVSeparatorColor();
+    line.userInteractionEnabled = NO;
+    [line.heightAnchor constraintEqualToConstant: BCVHairline()].active = YES;
+    return line;
+}
+
+- (NSAttributedString *)bcv_footerTitle {
+    NSString *prefix = BCVIsRussian() ? @"Настройки " : @"";
+    NSString *suffix = BCVIsRussian() ? @"\u2026" : @" Settings\u2026";
+    UIColor *white = [UIColor whiteColor];
+    NSMutableAttributedString *title = [[NSMutableAttributedString alloc]
+        initWithString: [NSString stringWithFormat: @"%@VPN%@", prefix, suffix]
+            attributes: @{ NSFontAttributeName: [UIFont systemFontOfSize: 17],
+                           NSForegroundColorAttributeName: white }];
+    return title;
+}
+
 - (void)bcv_buildExpandedContent {
-    self.expandedContainer = [[UIView alloc] init];
-    self.expandedContainer.translatesAutoresizingMaskIntoConstraints = NO;
-    [self.view addSubview: self.expandedContainer];
+    UIView *container = [[UIView alloc] init];
+    container.translatesAutoresizingMaskIntoConstraints = NO;
+    container.clipsToBounds = YES;
+    container.layer.cornerRadius = kPanelCornerRadius;
+    container.layer.cornerCurve = kCACornerCurveContinuous;
+    container.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
+    self.expandedContainer = container;
+    [self.view addSubview: container];
 
     [NSLayoutConstraint activateConstraints: @[
-        [self.expandedContainer.leadingAnchor constraintEqualToAnchor: self.view.leadingAnchor constant: kExpandedPadding],
-        [self.expandedContainer.trailingAnchor constraintEqualToAnchor: self.view.trailingAnchor constant: -kExpandedPadding],
-        [self.expandedContainer.topAnchor constraintEqualToAnchor: self.view.topAnchor constant: kExpandedPadding],
-        [self.expandedContainer.bottomAnchor constraintEqualToAnchor: self.view.bottomAnchor constant: -kExpandedPadding],
+        [container.leadingAnchor constraintEqualToAnchor: self.view.leadingAnchor],
+        [container.trailingAnchor constraintEqualToAnchor: self.view.trailingAnchor],
+        [container.topAnchor constraintEqualToAnchor: self.view.topAnchor],
+        [container.bottomAnchor constraintEqualToAnchor: self.view.bottomAnchor],
     ]];
+
+    // Dark blurred backdrop for the list area (header and footer sit on top
+    // of it with a nearly opaque dark bar, like the system menus).
+    UIVisualEffectView *blur = [[UIVisualEffectView alloc]
+        initWithEffect: [UIBlurEffect effectWithStyle: UIBlurEffectStyleSystemMaterialDark]];
+    blur.translatesAutoresizingMaskIntoConstraints = NO;
+    blur.userInteractionEnabled = NO;
+    [container addSubview: blur];
+
+    UIView *dim = [[UIView alloc] init];
+    dim.translatesAutoresizingMaskIntoConstraints = NO;
+    dim.backgroundColor = [UIColor colorWithWhite: 0.0 alpha: 0.35];
+    dim.userInteractionEnabled = NO;
+    [container addSubview: dim];
+
+    // Header: globe + title, centered.
+    UIView *header = [[UIView alloc] init];
+    header.translatesAutoresizingMaskIntoConstraints = NO;
+    header.backgroundColor = BCVBarColor();
+    [container addSubview: header];
+
+    UIImageSymbolConfiguration *glyphConfig =
+        [UIImageSymbolConfiguration configurationWithPointSize: 22 weight: UIImageSymbolWeightMedium];
+    self.headerGlyphView = [[UIImageView alloc] initWithImage:
+        [UIImage systemImageNamed: @"globe" withConfiguration: glyphConfig]];
+    self.headerGlyphView.translatesAutoresizingMaskIntoConstraints = NO;
+    self.headerGlyphView.tintColor = [UIColor whiteColor];
+    self.headerGlyphView.contentMode = UIViewContentModeScaleAspectFit;
+    [header addSubview: self.headerGlyphView];
 
     self.expandedTitleLabel = [[UILabel alloc] init];
     self.expandedTitleLabel.translatesAutoresizingMaskIntoConstraints = NO;
     self.expandedTitleLabel.text = @"VPN";
-    self.expandedTitleLabel.font = [UIFont boldSystemFontOfSize: 17];
-    self.expandedTitleLabel.textColor = [UIColor labelColor];
-    [self.expandedContainer addSubview: self.expandedTitleLabel];
+    self.expandedTitleLabel.font = [UIFont systemFontOfSize: 18 weight: UIFontWeightSemibold];
+    self.expandedTitleLabel.textColor = [UIColor whiteColor];
+    self.expandedTitleLabel.textAlignment = NSTextAlignmentCenter;
+    [header addSubview: self.expandedTitleLabel];
+
+    UIView *headerSeparator = [self bcv_makeSeparator];
+    [container addSubview: headerSeparator];
+
+    // Footer: "VPN settings..." button.
+    self.footerButton = [UIButton buttonWithType: UIButtonTypeCustom];
+    self.footerButton.translatesAutoresizingMaskIntoConstraints = NO;
+    self.footerButton.backgroundColor = BCVBarColor();
+    [self.footerButton setAttributedTitle: [self bcv_footerTitle] forState: UIControlStateNormal];
+    [self.footerButton addTarget: self action: @selector(bcv_openVPNSettings) forControlEvents: UIControlEventTouchUpInside];
+    [self.footerButton addTarget: self action: @selector(bcv_rowDown:)
+                forControlEvents: UIControlEventTouchDown | UIControlEventTouchDragEnter];
+    [self.footerButton addTarget: self action: @selector(bcv_rowUp:)
+                forControlEvents: UIControlEventTouchUpInside | UIControlEventTouchUpOutside |
+                                  UIControlEventTouchDragExit | UIControlEventTouchCancel];
+    [container addSubview: self.footerButton];
+
+    UIView *footerSeparator = [self bcv_makeSeparator];
+    [container addSubview: footerSeparator];
+
+    // Scrollable list of VPN rows between header and footer.
+    self.rowScrollView = [[UIScrollView alloc] init];
+    self.rowScrollView.translatesAutoresizingMaskIntoConstraints = NO;
+    self.rowScrollView.showsVerticalScrollIndicator = NO;
+    self.rowScrollView.alwaysBounceVertical = NO;
+    [container addSubview: self.rowScrollView];
 
     self.rowStack = [[UIStackView alloc] init];
     self.rowStack.translatesAutoresizingMaskIntoConstraints = NO;
     self.rowStack.axis = UILayoutConstraintAxisVertical;
-    self.rowStack.spacing = 4;
-    [self.expandedContainer addSubview: self.rowStack];
+    self.rowStack.spacing = 0;
+    [self.rowScrollView addSubview: self.rowStack];
 
     [NSLayoutConstraint activateConstraints: @[
-        [self.expandedTitleLabel.topAnchor constraintEqualToAnchor: self.expandedContainer.topAnchor],
-        [self.expandedTitleLabel.leadingAnchor constraintEqualToAnchor: self.expandedContainer.leadingAnchor],
-        [self.expandedTitleLabel.trailingAnchor constraintEqualToAnchor: self.expandedContainer.trailingAnchor],
-        [self.expandedTitleLabel.heightAnchor constraintEqualToConstant: kTitleHeight],
+        [blur.leadingAnchor constraintEqualToAnchor: container.leadingAnchor],
+        [blur.trailingAnchor constraintEqualToAnchor: container.trailingAnchor],
+        [blur.topAnchor constraintEqualToAnchor: container.topAnchor],
+        [blur.bottomAnchor constraintEqualToAnchor: container.bottomAnchor],
 
-        [self.rowStack.topAnchor constraintEqualToAnchor: self.expandedTitleLabel.bottomAnchor constant: 4],
-        [self.rowStack.leadingAnchor constraintEqualToAnchor: self.expandedContainer.leadingAnchor],
-        [self.rowStack.trailingAnchor constraintEqualToAnchor: self.expandedContainer.trailingAnchor],
+        [dim.leadingAnchor constraintEqualToAnchor: container.leadingAnchor],
+        [dim.trailingAnchor constraintEqualToAnchor: container.trailingAnchor],
+        [dim.topAnchor constraintEqualToAnchor: container.topAnchor],
+        [dim.bottomAnchor constraintEqualToAnchor: container.bottomAnchor],
+
+        [header.leadingAnchor constraintEqualToAnchor: container.leadingAnchor],
+        [header.trailingAnchor constraintEqualToAnchor: container.trailingAnchor],
+        [header.topAnchor constraintEqualToAnchor: container.topAnchor],
+        [header.heightAnchor constraintEqualToConstant: kHeaderHeight],
+
+        [self.headerGlyphView.centerXAnchor constraintEqualToAnchor: header.centerXAnchor],
+        [self.headerGlyphView.centerYAnchor constraintEqualToAnchor: header.topAnchor constant: 34],
+        [self.headerGlyphView.widthAnchor constraintEqualToConstant: 32],
+        [self.headerGlyphView.heightAnchor constraintEqualToConstant: 32],
+
+        [self.expandedTitleLabel.centerXAnchor constraintEqualToAnchor: header.centerXAnchor],
+        [self.expandedTitleLabel.centerYAnchor constraintEqualToAnchor: header.topAnchor constant: 70],
+        [self.expandedTitleLabel.leadingAnchor constraintGreaterThanOrEqualToAnchor: header.leadingAnchor constant: 16],
+
+        [headerSeparator.leadingAnchor constraintEqualToAnchor: container.leadingAnchor],
+        [headerSeparator.trailingAnchor constraintEqualToAnchor: container.trailingAnchor],
+        [headerSeparator.topAnchor constraintEqualToAnchor: header.bottomAnchor],
+
+        [self.footerButton.leadingAnchor constraintEqualToAnchor: container.leadingAnchor],
+        [self.footerButton.trailingAnchor constraintEqualToAnchor: container.trailingAnchor],
+        [self.footerButton.bottomAnchor constraintEqualToAnchor: container.bottomAnchor],
+        [self.footerButton.heightAnchor constraintEqualToConstant: kFooterHeight],
+
+        [footerSeparator.leadingAnchor constraintEqualToAnchor: container.leadingAnchor],
+        [footerSeparator.trailingAnchor constraintEqualToAnchor: container.trailingAnchor],
+        [footerSeparator.bottomAnchor constraintEqualToAnchor: self.footerButton.topAnchor],
+
+        [self.rowScrollView.leadingAnchor constraintEqualToAnchor: container.leadingAnchor],
+        [self.rowScrollView.trailingAnchor constraintEqualToAnchor: container.trailingAnchor],
+        [self.rowScrollView.topAnchor constraintEqualToAnchor: header.bottomAnchor],
+        [self.rowScrollView.bottomAnchor constraintEqualToAnchor: self.footerButton.topAnchor],
+
+        [self.rowStack.topAnchor constraintEqualToAnchor: self.rowScrollView.contentLayoutGuide.topAnchor],
+        [self.rowStack.bottomAnchor constraintEqualToAnchor: self.rowScrollView.contentLayoutGuide.bottomAnchor],
+        [self.rowStack.leadingAnchor constraintEqualToAnchor: self.rowScrollView.contentLayoutGuide.leadingAnchor],
+        [self.rowStack.trailingAnchor constraintEqualToAnchor: self.rowScrollView.contentLayoutGuide.trailingAnchor],
+        [self.rowStack.widthAnchor constraintEqualToAnchor: self.rowScrollView.frameLayoutGuide.widthAnchor],
     ]];
 }
 
 - (void)refreshCollapsedAppearance {
-    BOOL active = [[BCVPNStore sharedStore] isAnyVPNActive];
-    self.tileBackgroundView.backgroundColor = active
-        ? [UIColor systemGreenColor]
-        : [[UIColor labelColor] colorWithAlphaComponent: 0.12];
+    // Same look whether or not a VPN is on: the tile never turns green.
+    self.tileBackgroundView.backgroundColor = [[UIColor labelColor] colorWithAlphaComponent: 0.12];
     self.glyphView.tintColor = [UIColor whiteColor];
 }
 
@@ -124,6 +266,73 @@ static const void *kBCVRowEntryKey = &kBCVRowEntryKey;
     });
 }
 
+#pragma mark - Rows
+
+- (UIButton *)bcv_makeRowForEntry:(BCVPNEntry *)entry isLast:(BOOL)isLast {
+    UIButton *row = [UIButton buttonWithType: UIButtonTypeCustom];
+    row.translatesAutoresizingMaskIntoConstraints = NO;
+    [row.heightAnchor constraintEqualToConstant: kRowHeight].active = YES;
+
+    UIImageSymbolConfiguration *checkConfig =
+        [UIImageSymbolConfiguration configurationWithPointSize: 17 weight: UIImageSymbolWeightSemibold];
+    UIImageView *check = [[UIImageView alloc] initWithImage:
+        [UIImage systemImageNamed: @"checkmark" withConfiguration: checkConfig]];
+    check.translatesAutoresizingMaskIntoConstraints = NO;
+    check.tintColor = [UIColor whiteColor];
+    check.contentMode = UIViewContentModeCenter;
+    check.hidden = !entry.active;
+    check.userInteractionEnabled = NO;
+    [row addSubview: check];
+
+    UILabel *label = [[UILabel alloc] init];
+    label.translatesAutoresizingMaskIntoConstraints = NO;
+    label.text = entry.displayName;
+    label.font = [UIFont systemFontOfSize: 17];
+    label.textColor = [UIColor whiteColor];
+    label.lineBreakMode = NSLineBreakByTruncatingTail;
+    label.userInteractionEnabled = NO;
+    [row addSubview: label];
+
+    [NSLayoutConstraint activateConstraints: @[
+        [check.leadingAnchor constraintEqualToAnchor: row.leadingAnchor constant: 14],
+        [check.centerYAnchor constraintEqualToAnchor: row.centerYAnchor],
+        [check.widthAnchor constraintEqualToConstant: 24],
+        [check.heightAnchor constraintEqualToConstant: 24],
+
+        [label.leadingAnchor constraintEqualToAnchor: row.leadingAnchor constant: kRowTextInset],
+        [label.trailingAnchor constraintEqualToAnchor: row.trailingAnchor constant: -16],
+        [label.centerYAnchor constraintEqualToAnchor: row.centerYAnchor],
+    ]];
+
+    if (!isLast) {
+        UIView *separator = [self bcv_makeSeparator];
+        [row addSubview: separator];
+        [NSLayoutConstraint activateConstraints: @[
+            [separator.leadingAnchor constraintEqualToAnchor: row.leadingAnchor constant: kRowTextInset],
+            [separator.trailingAnchor constraintEqualToAnchor: row.trailingAnchor],
+            [separator.bottomAnchor constraintEqualToAnchor: row.bottomAnchor],
+        ]];
+    }
+
+    objc_setAssociatedObject(row, kBCVRowEntryKey, entry, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    [row addTarget: self action: @selector(bcv_rowTapped:) forControlEvents: UIControlEventTouchUpInside];
+    [row addTarget: self action: @selector(bcv_rowDown:)
+  forControlEvents: UIControlEventTouchDown | UIControlEventTouchDragEnter];
+    [row addTarget: self action: @selector(bcv_rowUp:)
+  forControlEvents: UIControlEventTouchUpInside | UIControlEventTouchUpOutside |
+                    UIControlEventTouchDragExit | UIControlEventTouchCancel];
+    return row;
+}
+
+- (void)bcv_rowDown:(UIButton *)sender {
+    sender.backgroundColor = [UIColor colorWithWhite: 1.0 alpha: 0.14];
+}
+
+- (void)bcv_rowUp:(UIButton *)sender {
+    // The footer keeps its bar color; list rows go back to transparent.
+    sender.backgroundColor = (sender == self.footerButton) ? BCVBarColor() : [UIColor clearColor];
+}
+
 - (void)bcv_rebuildExpandedRows {
     for (UIView *view in self.rowStack.arrangedSubviews) {
         [self.rowStack removeArrangedSubview: view];
@@ -133,42 +342,35 @@ static const void *kBCVRowEntryKey = &kBCVRowEntryKey;
     NSArray<BCVPNEntry *> *entries = [[BCVPNStore sharedStore] availableVPNs];
 
     if (entries.count == 0) {
+        UIView *emptyRow = [[UIView alloc] init];
+        emptyRow.translatesAutoresizingMaskIntoConstraints = NO;
+        [emptyRow.heightAnchor constraintEqualToConstant: kRowHeight].active = YES;
+
         UILabel *emptyLabel = [[UILabel alloc] init];
-        emptyLabel.text = [BCVPNStore sharedStore].available
-            ? @"Nenhuma VPN configurada"
-            : @"Não foi possível ler as VPNs";
-        emptyLabel.font = [UIFont systemFontOfSize: 15];
-        emptyLabel.textColor = [UIColor secondaryLabelColor];
-        emptyLabel.numberOfLines = 0;
+        BOOL ru = BCVIsRussian();
+        if ([BCVPNStore sharedStore].available) {
+            emptyLabel.text = ru ? @"Нет настроенных VPN" : @"No VPNs configured";
+        } else {
+            emptyLabel.text = ru ? @"Не удалось прочитать список VPN" : @"Couldn't read the VPN list";
+        }
+        emptyLabel.font = [UIFont systemFontOfSize: 17];
+        emptyLabel.textColor = [UIColor colorWithWhite: 1.0 alpha: 0.6];
         emptyLabel.translatesAutoresizingMaskIntoConstraints = NO;
-        [emptyLabel.heightAnchor constraintGreaterThanOrEqualToConstant: kRowHeight].active = YES;
-        [self.rowStack addArrangedSubview: emptyLabel];
+        [emptyRow addSubview: emptyLabel];
+        [NSLayoutConstraint activateConstraints: @[
+            [emptyLabel.leadingAnchor constraintEqualToAnchor: emptyRow.leadingAnchor constant: kRowTextInset],
+            [emptyLabel.trailingAnchor constraintEqualToAnchor: emptyRow.trailingAnchor constant: -16],
+            [emptyLabel.centerYAnchor constraintEqualToAnchor: emptyRow.centerYAnchor],
+        ]];
+        [self.rowStack addArrangedSubview: emptyRow];
+        return;
     }
 
+    NSUInteger index = 0;
     for (BCVPNEntry *entry in entries) {
-        UIButton *row = [UIButton buttonWithType: UIButtonTypeSystem];
-        row.translatesAutoresizingMaskIntoConstraints = NO;
-        [row.heightAnchor constraintEqualToConstant: kRowHeight].active = YES;
-        row.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeft;
-        row.titleLabel.font = [UIFont systemFontOfSize: 16];
-        row.backgroundColor = [[UIColor labelColor] colorWithAlphaComponent: 0.06];
-        row.layer.cornerRadius = 10;
-        row.layer.cornerCurve = kCACornerCurveContinuous;
-        // contentEdgeInsets is deprecated but fine as long as .configuration
-        // is never set on this button.
-        #pragma clang diagnostic push
-        #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-        row.contentEdgeInsets = UIEdgeInsetsMake(0, 12, 0, 12);
-        #pragma clang diagnostic pop
-
-        NSString *title = entry.active ? [NSString stringWithFormat: @"✓ %@", entry.displayName] : entry.displayName;
-        [row setTitle: title forState: UIControlStateNormal];
-        [row setTitleColor: entry.active ? [UIColor systemGreenColor] : [UIColor labelColor] forState: UIControlStateNormal];
-
-        objc_setAssociatedObject(row, kBCVRowEntryKey, entry, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        [row addTarget: self action: @selector(bcv_rowTapped:) forControlEvents: UIControlEventTouchUpInside];
-
-        [self.rowStack addArrangedSubview: row];
+        BOOL isLast = (index == entries.count - 1);
+        [self.rowStack addArrangedSubview: [self bcv_makeRowForEntry: entry isLast: isLast]];
+        index++;
     }
 }
 
@@ -186,6 +388,51 @@ static const void *kBCVRowEntryKey = &kBCVRowEntryKey;
     });
 }
 
+#pragma mark - Footer: open Settings > VPN
+
+- (void)bcv_openVPNSettings {
+    NSArray<NSString *> *candidates = @[
+        @"prefs:root=General&path=VPN",
+        @"prefs:root=VPN",
+    ];
+
+    BOOL opened = NO;
+    Class workspaceClass = NSClassFromString(@"LSApplicationWorkspace");
+    SEL defaultSel = NSSelectorFromString(@"defaultWorkspace");
+    SEL openSel = NSSelectorFromString(@"openSensitiveURL:withOptions:");
+
+    if (workspaceClass && [workspaceClass respondsToSelector: defaultSel]) {
+        id workspace = ((id (*)(id, SEL))objc_msgSend)(workspaceClass, defaultSel);
+        if ([workspace respondsToSelector: openSel]) {
+            for (NSString *candidate in candidates) {
+                NSURL *url = [NSURL URLWithString: candidate];
+                opened = ((BOOL (*)(id, SEL, id, id))objc_msgSend)(workspace, openSel, url, nil);
+                if (opened) {
+                    break;
+                }
+            }
+        }
+    }
+
+    if (!opened) {
+        [[UIApplication sharedApplication] openURL: [NSURL URLWithString: candidates.firstObject]
+                                           options: @{}
+                                 completionHandler: nil];
+    }
+
+    // Opening Settings normally closes Control Center on its own; this just
+    // makes sure it goes away even if the launch is slow.
+    Class ccControllerClass = NSClassFromString(@"SBControlCenterController");
+    SEL sharedSel = NSSelectorFromString(@"sharedInstance");
+    SEL dismissSel = NSSelectorFromString(@"dismissAnimated:");
+    if (ccControllerClass && [ccControllerClass respondsToSelector: sharedSel]) {
+        id controller = ((id (*)(id, SEL))objc_msgSend)(ccControllerClass, sharedSel);
+        if ([controller respondsToSelector: dismissSel]) {
+            ((void (*)(id, SEL, BOOL))objc_msgSend)(controller, dismissSel, YES);
+        }
+    }
+}
+
 #pragma mark - CCUIContentModuleContentViewController
 
 - (BOOL)shouldBeginTransitionToExpandedContentModule {
@@ -193,8 +440,11 @@ static const void *kBCVRowEntryKey = &kBCVRowEntryKey;
     // preferredExpandedContentHeight right after this to size the panel.
     NSArray<BCVPNEntry *> *entries = [[BCVPNStore sharedStore] availableVPNs];
     NSInteger rowCount = MAX((NSInteger) entries.count, 1);
-    CGFloat height = kTitleHeight + 4 + (rowCount * (kRowHeight + 4)) + kExpandedPadding * 2;
+    CGFloat height = kHeaderHeight + (rowCount * kRowHeight) + kFooterHeight;
     _preferredExpandedContentHeight = MIN(height, kMaxExpandedHeight);
+
+    // The expanded menu draws its own dark panel, like the system menus.
+    _providesOwnPlatter = YES;
     return YES;
 }
 
@@ -203,6 +453,7 @@ static const void *kBCVRowEntryKey = &kBCVRowEntryKey;
 
     if (willTransition) {
         [self bcv_rebuildExpandedRows];
+        [self.rowScrollView setContentOffset: CGPointZero animated: NO];
     }
 
     [UIView animateWithDuration: 0.2 animations: ^{
@@ -213,6 +464,7 @@ static const void *kBCVRowEntryKey = &kBCVRowEntryKey;
 
 - (void)didTransitionToExpandedContentMode:(BOOL)didTransition {
     if (!didTransition) {
+        _providesOwnPlatter = NO;
         [self refreshCollapsedAppearance];
     }
 }
