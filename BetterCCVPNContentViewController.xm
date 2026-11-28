@@ -7,7 +7,6 @@
 static const CGFloat kHeaderHeight = 97.0;
 static const CGFloat kRowHeight = 52.0;
 static const CGFloat kFooterHeight = 52.0;
-static const CGFloat kPanelCornerRadius = 38.0;
 static const CGFloat kRowTextInset = 45.0;   // where the row title starts
 static const CGFloat kMaxExpandedHeight = 440.0;
 
@@ -18,17 +17,16 @@ static BOOL BCVIsRussian(void) {
     return [lang hasPrefix: @"ru"];
 }
 
-// Tuning knobs for the look. Control Center already blurs the wallpaper behind
-// a module, so the panel and the tile are just translucent black layers on
-// top of that backdrop (the module draws its own platter, like system menus).
-static const CGFloat kBarDimAlpha = 0.55;    // header / footer bars
-static const CGFloat kListDimAlpha = 0.68;   // behind the list rows
-static const CGFloat kTileDimAlpha = 0.60;   // collapsed tile, not pressed
+// Control Center always draws its own platter (the system "module material")
+// under this module, both for the tile and for the expanded menu. So:
+//  - the tile and the menu's header/footer are left transparent and show that
+//    platter exactly like the system ones do;
+//  - the list area of the menu is that same platter, darkened by a constant
+//    amount (measured from the system Wi-Fi / Screen Recording menus).
+static const CGFloat kListSubtract = 24.0 / 255.0;   // how much darker the list area is
+static const CGFloat kListFallbackAlpha = 0.27;      // used only if the backdrop filter is unavailable
 static const CGFloat kTileCornerRadius = 22.0;
-
-static UIColor *BCVBarColor(void) {
-    return [UIColor colorWithWhite: 0.0 alpha: kBarDimAlpha];
-}
+static const CGFloat kPressedOutset = 1.0;           // pressed colour overlaps the platter edge a bit
 
 static UIColor *BCVSeparatorColor(void) {
     return [UIColor colorWithWhite: 1.0 alpha: 0.22];
@@ -42,6 +40,75 @@ static UIColor *BCVPressedTileColor(void) {
 static CGFloat BCVHairline(void) {
     return 1.0 / [UIScreen mainScreen].scale;
 }
+
+// A view that darkens whatever is behind it by a constant amount (out = in - amount),
+// done with a backdrop layer + colour matrix like system materials do.
+// Falls back to a plain translucent black layer if those private classes are missing.
+typedef struct {
+    float m11, m12, m13, m14, m15;
+    float m21, m22, m23, m24, m25;
+    float m31, m32, m33, m34, m35;
+    float m41, m42, m43, m44, m45;
+} BCVColorMatrix;
+
+@interface BCVSubtractView : UIView
+- (instancetype)initWithAmount:(CGFloat)amount fallbackAlpha:(CGFloat)fallbackAlpha;
+@end
+
+@implementation BCVSubtractView
+
++ (Class)layerClass {
+    Class backdrop = NSClassFromString(@"CABackdropLayer");
+    return backdrop ?: [CALayer class];
+}
+
+- (instancetype)initWithAmount:(CGFloat)amount fallbackAlpha:(CGFloat)fallbackAlpha {
+    self = [super initWithFrame: CGRectZero];
+    if (!self) {
+        return nil;
+    }
+    self.userInteractionEnabled = NO;
+
+    BOOL configured = NO;
+    Class backdropClass = NSClassFromString(@"CABackdropLayer");
+    Class filterClass = NSClassFromString(@"CAFilter");
+    SEL filterSel = NSSelectorFromString(@"filterWithType:");
+
+    if (backdropClass && [self.layer isKindOfClass: backdropClass] &&
+        filterClass && [filterClass respondsToSelector: filterSel]) {
+        id filter = ((id (*)(id, SEL, id))objc_msgSend)(filterClass, filterSel, @"colorMatrix");
+        if (filter) {
+            float a = (float)-amount;
+            BCVColorMatrix matrix = {
+                1, 0, 0, 0, a,
+                0, 1, 0, 0, a,
+                0, 0, 1, 0, a,
+                0, 0, 0, 1, 0,
+            };
+            NSValue *value = [NSValue valueWithBytes: &matrix objCType: "{CAColorMatrix=ffffffffffffffffffff}"];
+            @try {
+                [filter setValue: value forKey: @"inputColorMatrix"];
+                [self.layer setValue: @[filter] forKey: @"filters"];
+                if ([self.layer respondsToSelector: NSSelectorFromString(@"setScale:")]) {
+                    [self.layer setValue: @1.0 forKey: @"scale"];
+                }
+                if ([self.layer respondsToSelector: NSSelectorFromString(@"setEnabled:")]) {
+                    [self.layer setValue: @YES forKey: @"enabled"];
+                }
+                configured = YES;
+            } @catch (NSException *exception) {
+                configured = NO;
+            }
+        }
+    }
+
+    if (!configured) {
+        self.backgroundColor = [UIColor colorWithWhite: 0.0 alpha: fallbackAlpha];
+    }
+    return self;
+}
+
+@end
 
 // Collapsed tile that reports "being held" so it can show the pressed colour.
 @interface BCVTileView : UIView
@@ -85,6 +152,7 @@ static CGFloat BCVHairline(void) {
 
 @interface BetterCCVPNContentViewController ()
 @property (nonatomic, strong) BCVTileView *tileBackgroundView;
+@property (nonatomic, strong) UIView *pressedOverlay;
 @property (nonatomic, strong) UIImageView *glyphView;
 @property (nonatomic, strong) UIView *expandedContainer;
 @property (nonatomic, strong) UILabel *expandedTitleLabel;
@@ -121,9 +189,19 @@ static CGFloat BCVHairline(void) {
     self.tileBackgroundView.pressHandler = ^(BOOL pressed) {
         [weakSelf bcv_applyTilePressed: pressed];
     };
-    self.tileBackgroundView.layer.cornerRadius = kTileCornerRadius;
-    self.tileBackgroundView.layer.cornerCurve = kCACornerCurveContinuous;
+    self.tileBackgroundView.backgroundColor = [UIColor clearColor];
     [self.view addSubview: self.tileBackgroundView];
+
+    // Pressed colour. Slightly larger than the tile so the platter underneath
+    // cannot show through as a thin rim at the edges.
+    self.pressedOverlay = [[UIView alloc] init];
+    self.pressedOverlay.translatesAutoresizingMaskIntoConstraints = NO;
+    self.pressedOverlay.backgroundColor = BCVPressedTileColor();
+    self.pressedOverlay.layer.cornerRadius = kTileCornerRadius + kPressedOutset;
+    self.pressedOverlay.layer.cornerCurve = kCACornerCurveContinuous;
+    self.pressedOverlay.userInteractionEnabled = NO;
+    self.pressedOverlay.alpha = 0.0;
+    [self.tileBackgroundView addSubview: self.pressedOverlay];
 
     self.glyphView = [[UIImageView alloc] initWithImage:
         [[UIImage imageNamed: @"Icon" inBundle: [NSBundle bundleForClass: [self class]] compatibleWithTraitCollection: nil]
@@ -137,6 +215,11 @@ static CGFloat BCVHairline(void) {
         [self.tileBackgroundView.trailingAnchor constraintEqualToAnchor: self.view.trailingAnchor],
         [self.tileBackgroundView.topAnchor constraintEqualToAnchor: self.view.topAnchor],
         [self.tileBackgroundView.bottomAnchor constraintEqualToAnchor: self.view.bottomAnchor],
+
+        [self.pressedOverlay.leadingAnchor constraintEqualToAnchor: self.tileBackgroundView.leadingAnchor constant: -kPressedOutset],
+        [self.pressedOverlay.trailingAnchor constraintEqualToAnchor: self.tileBackgroundView.trailingAnchor constant: kPressedOutset],
+        [self.pressedOverlay.topAnchor constraintEqualToAnchor: self.tileBackgroundView.topAnchor constant: -kPressedOutset],
+        [self.pressedOverlay.bottomAnchor constraintEqualToAnchor: self.tileBackgroundView.bottomAnchor constant: kPressedOutset],
 
         [self.glyphView.centerXAnchor constraintEqualToAnchor: self.tileBackgroundView.centerXAnchor],
         [self.glyphView.centerYAnchor constraintEqualToAnchor: self.tileBackgroundView.centerYAnchor],
@@ -174,9 +257,6 @@ static CGFloat BCVHairline(void) {
 - (void)bcv_buildExpandedContent {
     UIView *container = [[UIView alloc] init];
     container.translatesAutoresizingMaskIntoConstraints = NO;
-    container.clipsToBounds = YES;
-    container.layer.cornerRadius = kPanelCornerRadius;
-    container.layer.cornerCurve = kCACornerCurveContinuous;
     container.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
     self.expandedContainer = container;
     [self.view addSubview: container];
@@ -191,7 +271,7 @@ static CGFloat BCVHairline(void) {
     // Header: globe + title, centered.
     UIView *header = [[UIView alloc] init];
     header.translatesAutoresizingMaskIntoConstraints = NO;
-    header.backgroundColor = BCVBarColor();
+    header.backgroundColor = [UIColor clearColor];
     [container addSubview: header];
 
     UIImageSymbolConfiguration *glyphConfig =
@@ -217,7 +297,7 @@ static CGFloat BCVHairline(void) {
     // Footer: "VPN settings..." button.
     self.footerButton = [UIButton buttonWithType: UIButtonTypeCustom];
     self.footerButton.translatesAutoresizingMaskIntoConstraints = NO;
-    self.footerButton.backgroundColor = BCVBarColor();
+    self.footerButton.backgroundColor = [UIColor clearColor];
     [self.footerButton setAttributedTitle: [self bcv_footerTitle] forState: UIControlStateNormal];
     [self.footerButton addTarget: self action: @selector(bcv_openVPNSettings) forControlEvents: UIControlEventTouchUpInside];
     [self.footerButton addTarget: self action: @selector(bcv_rowDown:)
@@ -230,12 +310,18 @@ static CGFloat BCVHairline(void) {
     UIView *footerSeparator = [self bcv_makeSeparator];
     [container addSubview: footerSeparator];
 
+    // Darker band behind the list rows (platter minus a constant, like the system menus).
+    BCVSubtractView *listBackdrop = [[BCVSubtractView alloc] initWithAmount: kListSubtract
+                                                              fallbackAlpha: kListFallbackAlpha];
+    listBackdrop.translatesAutoresizingMaskIntoConstraints = NO;
+    [container addSubview: listBackdrop];
+
     // Scrollable list of VPN rows between header and footer.
     self.rowScrollView = [[UIScrollView alloc] init];
     self.rowScrollView.translatesAutoresizingMaskIntoConstraints = NO;
     self.rowScrollView.showsVerticalScrollIndicator = NO;
     self.rowScrollView.alwaysBounceVertical = NO;
-    self.rowScrollView.backgroundColor = [UIColor colorWithWhite: 0.0 alpha: kListDimAlpha];
+    self.rowScrollView.backgroundColor = [UIColor clearColor];
     [container addSubview: self.rowScrollView];
 
     self.rowStack = [[UIStackView alloc] init];
@@ -277,6 +363,11 @@ static CGFloat BCVHairline(void) {
         [self.rowScrollView.topAnchor constraintEqualToAnchor: header.bottomAnchor],
         [self.rowScrollView.bottomAnchor constraintEqualToAnchor: self.footerButton.topAnchor],
 
+        [listBackdrop.leadingAnchor constraintEqualToAnchor: container.leadingAnchor],
+        [listBackdrop.trailingAnchor constraintEqualToAnchor: container.trailingAnchor],
+        [listBackdrop.topAnchor constraintEqualToAnchor: header.bottomAnchor],
+        [listBackdrop.bottomAnchor constraintEqualToAnchor: self.footerButton.topAnchor],
+
         [self.rowStack.topAnchor constraintEqualToAnchor: self.rowScrollView.contentLayoutGuide.topAnchor],
         [self.rowStack.bottomAnchor constraintEqualToAnchor: self.rowScrollView.contentLayoutGuide.bottomAnchor],
         [self.rowStack.leadingAnchor constraintEqualToAnchor: self.rowScrollView.contentLayoutGuide.leadingAnchor],
@@ -285,15 +376,9 @@ static CGFloat BCVHairline(void) {
     ]];
 }
 
-- (UIColor *)bcv_tileColor {
-    // Same look whether or not a VPN is on: the tile never turns green.
-    return self.tileBackgroundView.pressed
-        ? BCVPressedTileColor()
-        : [UIColor colorWithWhite: 0.0 alpha: kTileDimAlpha];
-}
-
 - (void)refreshCollapsedAppearance {
-    self.tileBackgroundView.backgroundColor = [self bcv_tileColor];
+    // Same look whether or not a VPN is on: the tile never turns green.
+    self.pressedOverlay.alpha = self.tileBackgroundView.pressed ? 1.0 : 0.0;
     self.glyphView.tintColor = [UIColor whiteColor];
 }
 
@@ -302,7 +387,7 @@ static CGFloat BCVHairline(void) {
                           delay: 0
                         options: UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionAllowUserInteraction | UIViewAnimationOptionBeginFromCurrentState
                      animations: ^{
-        self.tileBackgroundView.backgroundColor = [self bcv_tileColor];
+        self.pressedOverlay.alpha = pressed ? 1.0 : 0.0;
     } completion: nil];
 }
 
@@ -378,8 +463,7 @@ static CGFloat BCVHairline(void) {
 }
 
 - (void)bcv_rowUp:(UIButton *)sender {
-    // The footer keeps its bar color; list rows go back to transparent.
-    sender.backgroundColor = (sender == self.footerButton) ? BCVBarColor() : [UIColor clearColor];
+    sender.backgroundColor = [UIColor clearColor];
 }
 
 - (void)bcv_rebuildExpandedRows {
