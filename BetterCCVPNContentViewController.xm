@@ -30,7 +30,8 @@ static const CGFloat kListFallbackAlpha = 0.17;      // used only if the backdro
 static const CGFloat kPressedAdd = 50.0 / 255.0;     // how much lighter a held tile gets
 static const CGFloat kPressedFallbackAlpha = 0.19;   // used only if the backdrop filter is unavailable
 static const CGFloat kTileCornerRadius = 22.0;
-static const CGFloat kPressedOutset = 0.75;          // held layer slightly overlaps the platter edge (hides its dark rim)
+static const CGFloat kPressedOutset = 0.6;           // held layer slightly overlaps the platter edge (hides its dark rim)
+static const CGFloat kFooterHighlightInset = 0.33;   // keeps the footer highlight off the platter's rim
 static const CGFloat kPanelCornerRadius = 40.0;      // corner radius of the expanded platter (measured)
 
 static UIColor *BCVSeparatorColor(void) {
@@ -155,7 +156,9 @@ typedef struct {
 @property (nonatomic, strong) BCVTileView *tileBackgroundView;
 @property (nonatomic, strong) UIView *pressedOverlay;
 @property (nonatomic, strong) UIImageView *glyphView;
+@property (nonatomic, strong) UIView *expandedClipView;
 @property (nonatomic, strong) UIView *expandedContainer;
+@property (nonatomic, assign) CGSize collapsedSize;
 @property (nonatomic, strong) UILabel *expandedTitleLabel;
 @property (nonatomic, strong) UIImageView *headerGlyphView;
 @property (nonatomic, strong) UIScrollView *rowScrollView;
@@ -259,18 +262,34 @@ typedef struct {
 }
 
 - (void)bcv_buildExpandedContent {
-    UIView *container = [[UIView alloc] init];
-    container.translatesAutoresizingMaskIntoConstraints = NO;
-    container.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
-    self.expandedContainer = container;
-    [self.view addSubview: container];
+    // The menu is always laid out at its final size inside a fixed-size container.
+    // While Control Center grows the module from the tile, the container is
+    // scaled up from the tile (see willTransitionToExpandedContentMode:) and
+    // clipped by the clip view, so the menu grows out of the tile as one piece.
+    UIView *clip = [[UIView alloc] init];
+    clip.translatesAutoresizingMaskIntoConstraints = NO;
+    clip.clipsToBounds = YES;
+    clip.layer.cornerRadius = kTileCornerRadius;
+    clip.layer.cornerCurve = kCACornerCurveCircular;
+    clip.userInteractionEnabled = NO;
+    self.expandedClipView = clip;
+    [self.view addSubview: clip];
 
     [NSLayoutConstraint activateConstraints: @[
-        [container.leadingAnchor constraintEqualToAnchor: self.view.leadingAnchor],
-        [container.trailingAnchor constraintEqualToAnchor: self.view.trailingAnchor],
-        [container.topAnchor constraintEqualToAnchor: self.view.topAnchor],
-        [container.bottomAnchor constraintEqualToAnchor: self.view.bottomAnchor],
+        [clip.leadingAnchor constraintEqualToAnchor: self.view.leadingAnchor],
+        [clip.trailingAnchor constraintEqualToAnchor: self.view.trailingAnchor],
+        [clip.topAnchor constraintEqualToAnchor: self.view.topAnchor],
+        [clip.bottomAnchor constraintEqualToAnchor: self.view.bottomAnchor],
     ]];
+
+    UIView *container = [[UIView alloc] initWithFrame:
+        CGRectMake(0, 0, _preferredExpandedContentWidth, _preferredExpandedContentHeight)];
+    container.translatesAutoresizingMaskIntoConstraints = YES;
+    container.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleRightMargin |
+                                 UIViewAutoresizingFlexibleTopMargin | UIViewAutoresizingFlexibleBottomMargin;
+    container.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
+    self.expandedContainer = container;
+    [clip addSubview: container];
 
     // Header: globe + title, centered.
     UIView *header = [[UIView alloc] init];
@@ -312,14 +331,14 @@ typedef struct {
     self.footerHighlight.translatesAutoresizingMaskIntoConstraints = NO;
     self.footerHighlight.userInteractionEnabled = NO;
     self.footerHighlight.backgroundColor = [UIColor clearColor];
-    self.footerHighlight.layer.cornerRadius = kPanelCornerRadius;
+    self.footerHighlight.layer.cornerRadius = kPanelCornerRadius - kFooterHighlightInset;
     self.footerHighlight.layer.cornerCurve = kCACornerCurveCircular;   // the platter corner is a plain circular arc
     self.footerHighlight.layer.maskedCorners = kCALayerMinXMaxYCorner | kCALayerMaxXMaxYCorner;
     [self.footerButton addSubview: self.footerHighlight];
     [NSLayoutConstraint activateConstraints: @[
-        [self.footerHighlight.leadingAnchor constraintEqualToAnchor: self.footerButton.leadingAnchor],
-        [self.footerHighlight.trailingAnchor constraintEqualToAnchor: self.footerButton.trailingAnchor],
-        [self.footerHighlight.bottomAnchor constraintEqualToAnchor: self.footerButton.bottomAnchor],
+        [self.footerHighlight.leadingAnchor constraintEqualToAnchor: self.footerButton.leadingAnchor constant: kFooterHighlightInset],
+        [self.footerHighlight.trailingAnchor constraintEqualToAnchor: self.footerButton.trailingAnchor constant: -kFooterHighlightInset],
+        [self.footerHighlight.bottomAnchor constraintEqualToAnchor: self.footerButton.bottomAnchor constant: -kFooterHighlightInset],
         [self.footerHighlight.heightAnchor constraintEqualToConstant: kPanelCornerRadius * 2.0],
     ]];
     [self.footerButton setAttributedTitle: [self bcv_footerTitle] forState: UIControlStateNormal];
@@ -577,6 +596,32 @@ typedef struct {
 
 #pragma mark - CCUIContentModuleContentViewController
 
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+
+    // Remember how big the collapsed tile is (the menu grows out of it).
+    CGSize size = self.view.bounds.size;
+    if (!self.expanded && size.width > 1 && size.width < [UIScreen mainScreen].bounds.size.width * 0.5) {
+        self.collapsedSize = size;
+    }
+
+    // Keep the fixed-size menu centred in whatever size the module currently has.
+    self.expandedContainer.center = CGPointMake(CGRectGetMidX(self.expandedClipView.bounds),
+                                                CGRectGetMidY(self.expandedClipView.bounds));
+}
+
+// Transform that shrinks the full-size menu down to the size of the tile.
+- (CGAffineTransform)bcv_collapsedTransform {
+    CGSize tile = self.collapsedSize;
+    CGFloat width = _preferredExpandedContentWidth;
+    CGFloat height = _preferredExpandedContentHeight;
+    if (tile.width <= 1 || width <= 1 || height <= 1) {
+        return CGAffineTransformMakeScale(0.25, 0.25);
+    }
+    CGFloat scale = MIN(tile.width / width, tile.height / height);
+    return CGAffineTransformMakeScale(scale, scale);
+}
+
 - (BOOL)shouldBeginTransitionToExpandedContentModule {
     // Row count has to be fresh before returning, since CC reads
     // preferredExpandedContentHeight right after this to size the panel.
@@ -584,22 +629,64 @@ typedef struct {
     NSInteger rowCount = MAX((NSInteger) entries.count, 1);
     CGFloat height = kHeaderHeight + (rowCount * kRowHeight) + kFooterHeight;
     _preferredExpandedContentHeight = MIN(height, kMaxExpandedHeight);
+
+    // Lay the menu out at its final size right away.
+    self.expandedContainer.bounds = CGRectMake(0, 0, _preferredExpandedContentWidth, _preferredExpandedContentHeight);
+    [self.expandedContainer layoutIfNeeded];
     return YES;
 }
 
 - (void)willTransitionToExpandedContentMode:(BOOL)willTransition {
     self.expanded = willTransition;
     [self.tileBackgroundView bcv_endPress];
+    self.expandedClipView.userInteractionEnabled = willTransition;
+
+    UIViewAnimationOptions options = UIViewAnimationOptionAllowUserInteraction | UIViewAnimationOptionBeginFromCurrentState;
 
     if (willTransition) {
         [self bcv_rebuildExpandedRows];
         [self.rowScrollView setContentOffset: CGPointZero animated: NO];
-    }
 
-    [UIView animateWithDuration: 0.2 animations: ^{
-        self.tileBackgroundView.alpha = willTransition ? 0.0 : 1.0;
-        self.expandedContainer.alpha = willTransition ? 1.0 : 0.0;
-    }];
+        // Start state: the whole menu shrunk onto the tile, invisible.
+        [UIView performWithoutAnimation: ^{
+            self.expandedContainer.bounds = CGRectMake(0, 0, self->_preferredExpandedContentWidth, self->_preferredExpandedContentHeight);
+            self.expandedContainer.center = CGPointMake(CGRectGetMidX(self.expandedClipView.bounds),
+                                                        CGRectGetMidY(self.expandedClipView.bounds));
+            self.expandedContainer.transform = CGAffineTransformIdentity;
+            [self.expandedContainer layoutIfNeeded];
+            self.expandedContainer.transform = [self bcv_collapsedTransform];
+            self.expandedContainer.alpha = 0.0;
+            self.expandedClipView.layer.cornerRadius = kTileCornerRadius;
+        }];
+
+        // The menu grows out of the tile...
+        [UIView animateWithDuration: 0.5 delay: 0 usingSpringWithDamping: 0.9 initialSpringVelocity: 0
+                            options: options
+                         animations: ^{
+            self.expandedContainer.transform = CGAffineTransformIdentity;
+            self.expandedClipView.layer.cornerRadius = kPanelCornerRadius;
+        } completion: nil];
+        // ...while the tile fades out and the menu fades in.
+        [UIView animateWithDuration: 0.18 delay: 0.04 options: options animations: ^{
+            self.expandedContainer.alpha = 1.0;
+        } completion: nil];
+        [UIView animateWithDuration: 0.12 delay: 0 options: options animations: ^{
+            self.tileBackgroundView.alpha = 0.0;
+        } completion: nil];
+    } else {
+        [UIView animateWithDuration: 0.35 delay: 0 usingSpringWithDamping: 1.0 initialSpringVelocity: 0
+                            options: options
+                         animations: ^{
+            self.expandedContainer.transform = [self bcv_collapsedTransform];
+            self.expandedClipView.layer.cornerRadius = kTileCornerRadius;
+        } completion: nil];
+        [UIView animateWithDuration: 0.15 delay: 0 options: options animations: ^{
+            self.expandedContainer.alpha = 0.0;
+        } completion: nil];
+        [UIView animateWithDuration: 0.2 delay: 0.05 options: options animations: ^{
+            self.tileBackgroundView.alpha = 1.0;
+        } completion: nil];
+    }
 }
 
 - (void)didTransitionToExpandedContentMode:(BOOL)didTransition {
@@ -607,6 +694,9 @@ typedef struct {
         [self.tileBackgroundView bcv_endPress];
         self.tileBackgroundView.alpha = 1.0;
         self.expandedContainer.alpha = 0.0;
+        self.expandedContainer.transform = [self bcv_collapsedTransform];
+        self.expandedClipView.layer.cornerRadius = kTileCornerRadius;
+        self.expandedClipView.userInteractionEnabled = NO;
         [self refreshCollapsedAppearance];
     }
 }
