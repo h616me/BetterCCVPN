@@ -22,28 +22,27 @@ static BOOL BCVIsRussian(void) {
 //  - the tile and the menu's header/footer are left transparent and show that
 //    platter exactly like the system ones do;
 //  - the list area of the menu is that same platter, darkened by a constant
-//    amount (measured from the system Wi-Fi / Screen Recording menus).
-static const CGFloat kListSubtract = 24.0 / 255.0;   // how much darker the list area is
-static const CGFloat kListFallbackAlpha = 0.27;      // used only if the backdrop filter is unavailable
+//    amount, and a held tile is that same platter lightened by a constant
+//    amount (both measured from the system Wi-Fi / Screen Recording menus
+//    and the system tiles).
+static const CGFloat kListSubtract = 14.0 / 255.0;   // how much darker the list area is
+static const CGFloat kListFallbackAlpha = 0.17;      // used only if the backdrop filter is unavailable
+static const CGFloat kPressedAdd = 48.0 / 255.0;     // how much lighter a held tile gets
+static const CGFloat kPressedFallbackAlpha = 0.19;   // used only if the backdrop filter is unavailable
 static const CGFloat kTileCornerRadius = 22.0;
-static const CGFloat kPressedOutset = 1.0;           // pressed colour overlaps the platter edge a bit
 
 static UIColor *BCVSeparatorColor(void) {
     return [UIColor colorWithWhite: 1.0 alpha: 0.22];
-}
-
-// Colour of the collapsed tile while it is being held (same as the system tiles).
-static UIColor *BCVPressedTileColor(void) {
-    return [UIColor colorWithRed: 58.0/255.0 green: 55.0/255.0 blue: 58.0/255.0 alpha: 1.0];
 }
 
 static CGFloat BCVHairline(void) {
     return 1.0 / [UIScreen mainScreen].scale;
 }
 
-// A view that darkens whatever is behind it by a constant amount (out = in - amount),
-// done with a backdrop layer + colour matrix like system materials do.
-// Falls back to a plain translucent black layer if those private classes are missing.
+// A view that shifts whatever is behind it by a constant amount (out = in + shift;
+// negative shift = darker, positive = lighter), done with a backdrop layer + colour
+// matrix like system materials do. Falls back to a plain translucent colour layer
+// if those private classes are missing.
 typedef struct {
     float m11, m12, m13, m14, m15;
     float m21, m22, m23, m24, m25;
@@ -52,7 +51,7 @@ typedef struct {
 } BCVColorMatrix;
 
 @interface BCVSubtractView : UIView
-- (instancetype)initWithAmount:(CGFloat)amount fallbackAlpha:(CGFloat)fallbackAlpha;
+- (instancetype)initWithShift:(CGFloat)shift fallbackColor:(UIColor *)fallbackColor;
 @end
 
 @implementation BCVSubtractView
@@ -62,7 +61,7 @@ typedef struct {
     return backdrop ?: [CALayer class];
 }
 
-- (instancetype)initWithAmount:(CGFloat)amount fallbackAlpha:(CGFloat)fallbackAlpha {
+- (instancetype)initWithShift:(CGFloat)shift fallbackColor:(UIColor *)fallbackColor {
     self = [super initWithFrame: CGRectZero];
     if (!self) {
         return nil;
@@ -78,7 +77,7 @@ typedef struct {
         filterClass && [filterClass respondsToSelector: filterSel]) {
         id filter = ((id (*)(id, SEL, id))objc_msgSend)(filterClass, filterSel, @"colorMatrix");
         if (filter) {
-            float a = (float)-amount;
+            float a = (float)shift;
             BCVColorMatrix matrix = {
                 1, 0, 0, 0, a,
                 0, 1, 0, 0, a,
@@ -103,7 +102,7 @@ typedef struct {
     }
 
     if (!configured) {
-        self.backgroundColor = [UIColor colorWithWhite: 0.0 alpha: fallbackAlpha];
+        self.backgroundColor = fallbackColor;
     }
     return self;
 }
@@ -192,13 +191,15 @@ typedef struct {
     self.tileBackgroundView.backgroundColor = [UIColor clearColor];
     [self.view addSubview: self.tileBackgroundView];
 
-    // Pressed colour. Slightly larger than the tile so the platter underneath
-    // cannot show through as a thin rim at the edges.
-    self.pressedOverlay = [[UIView alloc] init];
+    // Held look: the platter underneath, made lighter (translucent, keeps the
+    // wallpaper hue), exactly like the system tiles.
+    self.pressedOverlay = [[BCVSubtractView alloc]
+        initWithShift: kPressedAdd
+        fallbackColor: [UIColor colorWithWhite: 1.0 alpha: kPressedFallbackAlpha]];
     self.pressedOverlay.translatesAutoresizingMaskIntoConstraints = NO;
-    self.pressedOverlay.backgroundColor = BCVPressedTileColor();
-    self.pressedOverlay.layer.cornerRadius = kTileCornerRadius + kPressedOutset;
+    self.pressedOverlay.layer.cornerRadius = kTileCornerRadius;
     self.pressedOverlay.layer.cornerCurve = kCACornerCurveContinuous;
+    self.pressedOverlay.layer.masksToBounds = YES;
     self.pressedOverlay.userInteractionEnabled = NO;
     self.pressedOverlay.alpha = 0.0;
     [self.tileBackgroundView addSubview: self.pressedOverlay];
@@ -216,10 +217,10 @@ typedef struct {
         [self.tileBackgroundView.topAnchor constraintEqualToAnchor: self.view.topAnchor],
         [self.tileBackgroundView.bottomAnchor constraintEqualToAnchor: self.view.bottomAnchor],
 
-        [self.pressedOverlay.leadingAnchor constraintEqualToAnchor: self.tileBackgroundView.leadingAnchor constant: -kPressedOutset],
-        [self.pressedOverlay.trailingAnchor constraintEqualToAnchor: self.tileBackgroundView.trailingAnchor constant: kPressedOutset],
-        [self.pressedOverlay.topAnchor constraintEqualToAnchor: self.tileBackgroundView.topAnchor constant: -kPressedOutset],
-        [self.pressedOverlay.bottomAnchor constraintEqualToAnchor: self.tileBackgroundView.bottomAnchor constant: kPressedOutset],
+        [self.pressedOverlay.leadingAnchor constraintEqualToAnchor: self.tileBackgroundView.leadingAnchor],
+        [self.pressedOverlay.trailingAnchor constraintEqualToAnchor: self.tileBackgroundView.trailingAnchor],
+        [self.pressedOverlay.topAnchor constraintEqualToAnchor: self.tileBackgroundView.topAnchor],
+        [self.pressedOverlay.bottomAnchor constraintEqualToAnchor: self.tileBackgroundView.bottomAnchor],
 
         [self.glyphView.centerXAnchor constraintEqualToAnchor: self.tileBackgroundView.centerXAnchor],
         [self.glyphView.centerYAnchor constraintEqualToAnchor: self.tileBackgroundView.centerYAnchor],
@@ -311,8 +312,9 @@ typedef struct {
     [container addSubview: footerSeparator];
 
     // Darker band behind the list rows (platter minus a constant, like the system menus).
-    BCVSubtractView *listBackdrop = [[BCVSubtractView alloc] initWithAmount: kListSubtract
-                                                              fallbackAlpha: kListFallbackAlpha];
+    BCVSubtractView *listBackdrop = [[BCVSubtractView alloc]
+        initWithShift: -kListSubtract
+        fallbackColor: [UIColor colorWithWhite: 0.0 alpha: kListFallbackAlpha]];
     listBackdrop.translatesAutoresizingMaskIntoConstraints = NO;
     [container addSubview: listBackdrop];
 
