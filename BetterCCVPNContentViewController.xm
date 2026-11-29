@@ -30,8 +30,8 @@ static const CGFloat kListFallbackAlpha = 0.17;      // used only if the backdro
 static const CGFloat kPressedAdd = 50.0 / 255.0;     // how much lighter a held tile gets
 static const CGFloat kPressedFallbackAlpha = 0.19;   // used only if the backdrop filter is unavailable
 static const CGFloat kTileCornerRadius = 22.0;
-static const CGFloat kPressedOutset = 1.0;           // held layer slightly overlaps the platter edge (hides its dark rim)
-static const CGFloat kPanelCornerRadius = 48.0;      // corner radius of the expanded platter (measured)
+static const CGFloat kPressedOutset = 0.75;          // held layer slightly overlaps the platter edge (hides its dark rim)
+static const CGFloat kPanelCornerRadius = 40.0;      // corner radius of the expanded platter (measured)
 
 static UIColor *BCVSeparatorColor(void) {
     return [UIColor colorWithWhite: 1.0 alpha: 0.22];
@@ -313,7 +313,7 @@ typedef struct {
     self.footerHighlight.userInteractionEnabled = NO;
     self.footerHighlight.backgroundColor = [UIColor clearColor];
     self.footerHighlight.layer.cornerRadius = kPanelCornerRadius;
-    self.footerHighlight.layer.cornerCurve = kCACornerCurveContinuous;
+    self.footerHighlight.layer.cornerCurve = kCACornerCurveCircular;   // the platter corner is a plain circular arc
     self.footerHighlight.layer.maskedCorners = kCALayerMinXMaxYCorner | kCALayerMaxXMaxYCorner;
     [self.footerButton addSubview: self.footerHighlight];
     [NSLayoutConstraint activateConstraints: @[
