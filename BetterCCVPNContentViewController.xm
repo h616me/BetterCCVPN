@@ -31,8 +31,9 @@ static const CGFloat kPressedAdd = 50.0 / 255.0;     // how much lighter a held 
 static const CGFloat kPressedFallbackAlpha = 0.19;   // used only if the backdrop filter is unavailable
 static const CGFloat kTileCornerRadius = 22.0;
 static const CGFloat kPressedOutset = 0.3;           // held layer slightly overlaps the platter edge (hides its dark rim)
-static const CGFloat kFooterHighlightInset = 0.5;    // keeps the footer highlight off the platter's rim
-static const CGFloat kPanelCornerRadius = 40.0;      // corner radius of the expanded platter (measured)
+static const CGFloat kFooterHighlightInset = 0.25;   // keeps the footer highlight off the platter's rim
+static const CGFloat kPanelCornerRadius = 32.0;      // expanded platter: continuous corner, radius 32 (fits the measured profile within 0.4 px)
+static const CGFloat kPanelCornerExtent = 49.0;      // how far a continuous radius-32 corner reaches along each edge
 
 static UIColor *BCVSeparatorColor(void) {
     return [UIColor colorWithWhite: 1.0 alpha: 0.22];
@@ -193,6 +194,13 @@ typedef struct {
 @property (nonatomic, strong) UIView *listFallbackView;
 @property (nonatomic, strong) UIView *expandedContainer;
 @property (nonatomic, assign) CGSize collapsedSize;
+@property (nonatomic, strong) CADisplayLink *transitionLink;
+@property (nonatomic, assign) CFTimeInterval transitionStart;
+@property (nonatomic, assign) BOOL transitionExpanding;
+@property (nonatomic, assign) BOOL transitionDecided;
+@property (nonatomic, assign) BOOL transitionUsesOwnClock;
+@property (nonatomic, assign) CGSize transitionFirstSize;
+@property (nonatomic, assign) CGFloat transitionStartProgress;
 @property (nonatomic, strong) UILabel *expandedTitleLabel;
 @property (nonatomic, strong) UIImageView *headerGlyphView;
 @property (nonatomic, strong) UIScrollView *rowScrollView;
@@ -222,8 +230,10 @@ typedef struct {
 }
 
 - (void)bcv_buildCollapsedContent {
+    // Frame based on purpose: Control Center gives the module view its final bounds
+    // right away when it expands, and the tile must not follow that (the glyph
+    // used to fly out of the centre of the final-size view).
     self.tileBackgroundView = [[BCVTileView alloc] init];
-    self.tileBackgroundView.translatesAutoresizingMaskIntoConstraints = NO;
     __weak BetterCCVPNContentViewController *weakSelf = self;
     self.tileBackgroundView.pressHandler = ^(BOOL pressed) {
         [weakSelf bcv_applyTilePressed: pressed];
@@ -252,11 +262,6 @@ typedef struct {
     [self.tileBackgroundView addSubview: self.glyphView];
 
     [NSLayoutConstraint activateConstraints: @[
-        [self.tileBackgroundView.leadingAnchor constraintEqualToAnchor: self.view.leadingAnchor],
-        [self.tileBackgroundView.trailingAnchor constraintEqualToAnchor: self.view.trailingAnchor],
-        [self.tileBackgroundView.topAnchor constraintEqualToAnchor: self.view.topAnchor],
-        [self.tileBackgroundView.bottomAnchor constraintEqualToAnchor: self.view.bottomAnchor],
-
         [self.pressedOverlay.leadingAnchor constraintEqualToAnchor: self.tileBackgroundView.leadingAnchor constant: -kPressedOutset],
         [self.pressedOverlay.trailingAnchor constraintEqualToAnchor: self.tileBackgroundView.trailingAnchor constant: kPressedOutset],
         [self.pressedOverlay.topAnchor constraintEqualToAnchor: self.tileBackgroundView.topAnchor constant: -kPressedOutset],
@@ -305,7 +310,7 @@ typedef struct {
     UIView *clip = [[UIView alloc] initWithFrame: CGRectZero];
     clip.clipsToBounds = YES;
     clip.layer.cornerRadius = kTileCornerRadius;
-    clip.layer.cornerCurve = kCACornerCurveCircular;
+    clip.layer.cornerCurve = kCACornerCurveContinuous;
     clip.userInteractionEnabled = NO;
     clip.layer.anchorPoint = CGPointMake(0, 0);
     clip.layer.position = CGPointZero;
@@ -361,14 +366,14 @@ typedef struct {
     self.footerHighlight.userInteractionEnabled = NO;
     self.footerHighlight.backgroundColor = [UIColor clearColor];
     self.footerHighlight.layer.cornerRadius = kPanelCornerRadius - kFooterHighlightInset;
-    self.footerHighlight.layer.cornerCurve = kCACornerCurveCircular;   // the platter corner is a plain circular arc
+    self.footerHighlight.layer.cornerCurve = kCACornerCurveContinuous;   // same curve as the platter
     self.footerHighlight.layer.maskedCorners = kCALayerMinXMaxYCorner | kCALayerMaxXMaxYCorner;
     [self.footerButton addSubview: self.footerHighlight];
     [NSLayoutConstraint activateConstraints: @[
         [self.footerHighlight.leadingAnchor constraintEqualToAnchor: self.footerButton.leadingAnchor constant: kFooterHighlightInset],
         [self.footerHighlight.trailingAnchor constraintEqualToAnchor: self.footerButton.trailingAnchor constant: -kFooterHighlightInset],
         [self.footerHighlight.bottomAnchor constraintEqualToAnchor: self.footerButton.bottomAnchor constant: -kFooterHighlightInset],
-        [self.footerHighlight.heightAnchor constraintEqualToConstant: kPanelCornerRadius * 2.0],
+        [self.footerHighlight.heightAnchor constraintEqualToConstant: kPanelCornerExtent * 2.0],
     ]];
     [self.footerButton setAttributedTitle: [self bcv_footerTitle] forState: UIControlStateNormal];
     [self.footerButton addTarget: self action: @selector(bcv_openVPNSettings) forControlEvents: UIControlEventTouchUpInside];
@@ -645,12 +650,19 @@ typedef struct {
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
 
-    // Remember how big the collapsed tile is (the menu grows out of it).
+    // Remember how big the collapsed tile is (the menu grows out of it) and keep
+    // the tile at exactly that size.
     CGSize size = self.view.bounds.size;
-    if (!self.expanded && size.width > 1 && size.width < [UIScreen mainScreen].bounds.size.width * 0.5) {
+    if (!self.expanded && !self.transitionLink && size.width > 1 &&
+        size.width < [UIScreen mainScreen].bounds.size.width * 0.5) {
         self.collapsedSize = size;
+        self.tileBackgroundView.frame = CGRectMake(0, 0, size.width, size.height);
         if (self.expandedContainer.alpha < 0.01) {
-            self.expandedClipView.frame = CGRectMake(0, 0, size.width, size.height);
+            [CATransaction begin];
+            [CATransaction setDisableActions: YES];
+            self.expandedClipView.layer.bounds = CGRectMake(0, 0, size.width, size.height);
+            self.expandedClipView.layer.position = CGPointZero;
+            [CATransaction commit];
         }
     }
 }
@@ -695,95 +707,212 @@ typedef struct {
     self.listFallbackView.hidden = settled;
 }
 
+#pragma mark - Grow / shrink driver
+
+// Puts clip, content scale and corner radius at the given size (0,0 anchored).
+- (void)bcv_applySize:(CGSize)size {
+    CGRect tile = [self bcv_tileRect];
+    CGRect fin = [self bcv_finalRect];
+    CGFloat width = MAX(size.width, 1.0);
+    CGFloat span = fin.size.width - tile.size.width;
+    CGFloat progress = span > 1.0 ? (width - tile.size.width) / span : 1.0;
+    progress = MIN(MAX(progress, 0.0), 1.0);
+    CGFloat scale = width / fin.size.width;
+
+    [CATransaction begin];
+    [CATransaction setDisableActions: YES];
+    self.expandedClipView.layer.bounds = CGRectMake(0, 0, width, MAX(size.height, 1.0));
+    self.expandedClipView.layer.position = CGPointZero;
+    self.expandedClipView.layer.cornerRadius = kTileCornerRadius + (kPanelCornerRadius - kTileCornerRadius) * progress;
+    self.expandedContainer.layer.transform = CATransform3DMakeScale(scale, scale, 1.0);
+    [CATransaction commit];
+}
+
+- (CGFloat)bcv_currentProgress {
+    CGRect tile = [self bcv_tileRect];
+    CGRect fin = [self bcv_finalRect];
+    CGFloat span = fin.size.width - tile.size.width;
+    if (span <= 1.0) {
+        return 1.0;
+    }
+    CGFloat progress = (self.expandedClipView.layer.bounds.size.width - tile.size.width) / span;
+    return MIN(MAX(progress, 0.0), 1.0);
+}
+
+// Spring-like ease: 0 -> 1, settles in roughly 0.4 s.
+static CGFloat BCVSpringProgress(CFTimeInterval t) {
+    const double omega = 16.0;
+    return (CGFloat)(1.0 - (1.0 + omega * t) * exp(-omega * t));
+}
+
+- (void)bcv_stopTransitionLink {
+    [self.transitionLink invalidate];
+    self.transitionLink = nil;
+}
+
+- (void)bcv_startTransitionExpanding:(BOOL)expanding startProgress:(CGFloat)startProgress {
+    [self bcv_stopTransitionLink];
+    self.transitionExpanding = expanding;
+    self.transitionStartProgress = startProgress;
+    self.transitionDecided = NO;
+    self.transitionUsesOwnClock = NO;
+    self.transitionFirstSize = CGSizeZero;
+    self.transitionStart = CACurrentMediaTime();
+
+    CADisplayLink *link = [CADisplayLink displayLinkWithTarget: self selector: @selector(bcv_tick:)];
+    [link addToRunLoop: [NSRunLoop mainRunLoop] forMode: NSRunLoopCommonModes];
+    self.transitionLink = link;
+}
+
+- (void)bcv_finishTransition {
+    [self bcv_stopTransitionLink];
+    [CATransaction begin];
+    [CATransaction setDisableActions: YES];
+    if (self.transitionExpanding) {
+        [self bcv_applySize: [self bcv_finalRect].size];
+        self.expandedContainer.layer.transform = CATransform3DIdentity;
+        [self bcv_setListSettled: YES];
+    } else {
+        [self bcv_applySize: [self bcv_tileRect].size];
+    }
+    [CATransaction commit];
+}
+
+- (void)bcv_tick:(CADisplayLink *)link {
+    CFTimeInterval t = CACurrentMediaTime() - self.transitionStart;
+    CGRect tile = [self bcv_tileRect];
+    CGRect fin = [self bcv_finalRect];
+    BOOL expanding = self.transitionExpanding;
+
+    CALayer *presentation = self.view.layer.presentationLayer;
+    CGSize pres = presentation ? presentation.bounds.size : self.view.bounds.size;
+
+    if (self.transitionFirstSize.width < 1.0) {
+        self.transitionFirstSize = pres;
+    }
+
+    // After a moment, find out whether Control Center animates the size of our
+    // view. If it does, follow it frame by frame so the menu and the platter are
+    // always the same size; if it does not, use an equivalent clock of our own.
+    if (!self.transitionDecided && t >= 0.06) {
+        CGSize first = self.transitionFirstSize;
+        BOOL ccAnimates = fabs(pres.width - first.width) > 1.0 || fabs(pres.height - first.height) > 1.0;
+        self.transitionUsesOwnClock = !ccAnimates;
+        self.transitionDecided = YES;
+    }
+
+    CGSize size;
+    CGFloat progress;
+    if (!self.transitionDecided) {
+        progress = self.transitionStartProgress;
+        size = CGSizeMake(tile.size.width + (fin.size.width - tile.size.width) * progress,
+                          tile.size.height + (fin.size.height - tile.size.height) * progress);
+    } else if (self.transitionUsesOwnClock) {
+        CGFloat eased = BCVSpringProgress(t);
+        progress = expanding ? self.transitionStartProgress + (1.0 - self.transitionStartProgress) * eased
+                             : self.transitionStartProgress * (1.0 - eased);
+        size = CGSizeMake(tile.size.width + (fin.size.width - tile.size.width) * progress,
+                          tile.size.height + (fin.size.height - tile.size.height) * progress);
+    } else {
+        size = pres;
+        CGFloat span = fin.size.width - tile.size.width;
+        progress = span > 1.0 ? (pres.width - tile.size.width) / span : 1.0;
+        progress = MIN(MAX(progress, 0.0), 1.0);
+    }
+
+    [self bcv_applySize: size];
+
+    BOOL done;
+    if (expanding) {
+        done = (self.transitionUsesOwnClock ? t > 0.5 : (progress > 0.995 && t > 0.12)) || t > 1.2;
+    } else {
+        done = (self.transitionUsesOwnClock ? t > 0.5 : (progress < 0.005 && t > 0.12)) || t > 1.2;
+    }
+    if (done) {
+        [self bcv_finishTransition];
+    }
+}
+
 - (void)willTransitionToExpandedContentMode:(BOOL)willTransition {
     self.expanded = willTransition;
     [self.tileBackgroundView bcv_endPress];
     self.expandedClipView.userInteractionEnabled = willTransition;
 
-    CGRect tileRect = [self bcv_tileRect];
     CGRect finalRect = [self bcv_finalRect];
-    CGFloat tileScale = [self bcv_collapsedTransform].a;
-
-    CALayer *clipLayer = self.expandedClipView.layer;
     CALayer *containerLayer = self.expandedContainer.layer;
     CALayer *tileLayer = self.tileBackgroundView.layer;
 
+    // The list darkening that uses a backdrop layer cannot follow scaling/clipping,
+    // so a plain translucent layer of nearly the same tone is used while animating.
     [self bcv_setListSettled: NO];
 
     if (willTransition) {
         [self bcv_rebuildExpandedRows];
         [self.rowScrollView setContentOffset: CGPointZero animated: NO];
 
-        // Final state goes into the model right away (no implicit animations);
-        // the grow-out-of-the-tile motion is added as explicit animations.
         [CATransaction begin];
         [CATransaction setDisableActions: YES];
-        containerLayer.transform = CATransform3DIdentity;
         self.expandedContainer.bounds = CGRectMake(0, 0, finalRect.size.width, finalRect.size.height);
         containerLayer.position = CGPointZero;
         [self.expandedContainer layoutIfNeeded];
         containerLayer.opacity = 1.0;
-        clipLayer.bounds = finalRect;
-        clipLayer.position = CGPointZero;
-        clipLayer.cornerRadius = kPanelCornerRadius;
         tileLayer.opacity = 0.0;
+        [self bcv_applySize: [self bcv_tileRect].size];   // start: the whole menu inside the tile
         [CATransaction commit];
 
-        // The whole menu (clip, content and scale) grows out of the tile as one piece.
-        BCVAnimateLayer(clipLayer, @"bounds", [NSValue valueWithCGRect: tileRect], [NSValue valueWithCGRect: finalRect], YES, 0, 0);
-        BCVAnimateLayer(clipLayer, @"cornerRadius", @(kTileCornerRadius), @(kPanelCornerRadius), YES, 0, 0);
-        BCVAnimateLayer(containerLayer, @"transform.scale", @(tileScale), @1.0, YES, 0, 0);
         BCVAnimateLayer(containerLayer, @"opacity", @0.0, @1.0, NO, 0.18, 0.04);
         BCVAnimateLayer(tileLayer, @"opacity", @1.0, @0.0, NO, 0.12, 0);
+        [self bcv_startTransitionExpanding: YES startProgress: 0.0];
     } else {
-        id clipFrom = BCVCurrentValue(clipLayer, @"bounds");
-        id cornerFrom = BCVCurrentValue(clipLayer, @"cornerRadius");
-        id scaleFrom = BCVCurrentValue(containerLayer, @"transform.scale");
         id opacityFrom = BCVCurrentValue(containerLayer, @"opacity");
         id tileFrom = BCVCurrentValue(tileLayer, @"opacity");
+        CGFloat startProgress = [self bcv_currentProgress];
 
         [CATransaction begin];
         [CATransaction setDisableActions: YES];
-        clipLayer.bounds = tileRect;
-        clipLayer.position = CGPointZero;
-        clipLayer.cornerRadius = kTileCornerRadius;
-        containerLayer.transform = CATransform3DMakeScale(tileScale, tileScale, 1.0);
         containerLayer.opacity = 0.0;
         tileLayer.opacity = 1.0;
         [CATransaction commit];
 
-        BCVAnimateLayer(clipLayer, @"bounds", clipFrom, [NSValue valueWithCGRect: tileRect], YES, 0, 0);
-        BCVAnimateLayer(clipLayer, @"cornerRadius", cornerFrom, @(kTileCornerRadius), YES, 0, 0);
-        BCVAnimateLayer(containerLayer, @"transform.scale", scaleFrom, @(tileScale), YES, 0, 0);
         BCVAnimateLayer(containerLayer, @"opacity", opacityFrom, @0.0, NO, 0.15, 0);
         BCVAnimateLayer(tileLayer, @"opacity", tileFrom, @1.0, NO, 0.2, 0.05);
+        [self bcv_startTransitionExpanding: NO startProgress: startProgress];
     }
 }
 
 - (void)didTransitionToExpandedContentMode:(BOOL)didTransition {
+    // If the driver is still running (it follows Control Center's own animation),
+    // let it end by itself a moment later; if it is already done this is a no-op.
+    if (self.transitionLink) {
+        self.transitionExpanding = didTransition;
+        __weak BetterCCVPNContentViewController *weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            BetterCCVPNContentViewController *strongSelf = weakSelf;
+            if (strongSelf && strongSelf.transitionLink && strongSelf.expanded == didTransition) {
+                [strongSelf bcv_finishTransition];
+            }
+        });
+    }
+
     [CATransaction begin];
     [CATransaction setDisableActions: YES];
     if (didTransition) {
-        // Settled: the menu is at its final size, exactly.
-        self.expandedClipView.layer.bounds = [self bcv_finalRect];
-        self.expandedClipView.layer.cornerRadius = kPanelCornerRadius;
-        self.expandedContainer.layer.transform = CATransform3DIdentity;
         self.expandedContainer.layer.opacity = 1.0;
         self.tileBackgroundView.layer.opacity = 0.0;
-        [self bcv_setListSettled: YES];
     } else {
         [self.tileBackgroundView bcv_endPress];
         self.tileBackgroundView.layer.opacity = 1.0;
         self.expandedContainer.layer.opacity = 0.0;
-        self.expandedContainer.layer.transform = [self bcv_collapsedTransformLayer];
-        self.expandedClipView.layer.bounds = [self bcv_tileRect];
-        self.expandedClipView.layer.cornerRadius = kTileCornerRadius;
         self.expandedClipView.userInteractionEnabled = NO;
     }
     [CATransaction commit];
     if (!didTransition) {
         [self refreshCollapsedAppearance];
     }
+}
+
+- (void)dealloc {
+    [self.transitionLink invalidate];
 }
 
 - (BOOL)shouldFinishTransitionToExpandedContentModule {
