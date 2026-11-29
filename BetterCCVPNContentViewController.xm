@@ -31,11 +31,43 @@ static const CGFloat kPressedAdd = 50.0 / 255.0;     // how much lighter a held 
 static const CGFloat kPressedFallbackAlpha = 0.19;   // used only if the backdrop filter is unavailable
 static const CGFloat kTileCornerRadius = 22.0;
 static const CGFloat kPressedOutset = 0.3;           // held layer slightly overlaps the platter edge (hides its dark rim)
-static const CGFloat kFooterHighlightInset = 1.0;    // keeps the footer highlight off the platter's rim
+static const CGFloat kFooterHighlightInset = 0.5;    // keeps the footer highlight off the platter's rim
 static const CGFloat kPanelCornerRadius = 40.0;      // corner radius of the expanded platter (measured)
 
 static UIColor *BCVSeparatorColor(void) {
     return [UIColor colorWithWhite: 1.0 alpha: 0.22];
+}
+
+// Explicit Core Animation helpers. Control Center calls the transition callbacks
+// from inside its own animation setup, where UIView animation blocks are applied
+// instantly. Explicit layer animations are not affected by that.
+static id BCVCurrentValue(CALayer *layer, NSString *keyPath) {
+    CALayer *presentation = layer.presentationLayer;
+    id value = [(presentation ?: layer) valueForKeyPath: keyPath];
+    return value;
+}
+
+static void BCVAnimateLayer(CALayer *layer, NSString *keyPath, id from, id to,
+                            BOOL spring, CFTimeInterval duration, CFTimeInterval delay) {
+    CABasicAnimation *animation;
+    if (spring) {
+        CASpringAnimation *springAnimation = [CASpringAnimation animationWithKeyPath: keyPath];
+        springAnimation.mass = 1.0;
+        springAnimation.stiffness = 250.0;
+        springAnimation.damping = 2.0 * 0.88 * sqrt(250.0);
+        springAnimation.initialVelocity = 0.0;
+        springAnimation.duration = springAnimation.settlingDuration;
+        animation = springAnimation;
+    } else {
+        animation = [CABasicAnimation animationWithKeyPath: keyPath];
+        animation.duration = duration;
+        animation.timingFunction = [CAMediaTimingFunction functionWithName: kCAMediaTimingFunctionEaseOut];
+    }
+    animation.fromValue = from;
+    animation.toValue = to;
+    animation.beginTime = CACurrentMediaTime() + delay;
+    animation.fillMode = kCAFillModeBackwards;
+    [layer addAnimation: animation forKey: [@"bcv." stringByAppendingString: keyPath]];
 }
 
 static CGFloat BCVHairline(void) {
@@ -157,6 +189,8 @@ typedef struct {
 @property (nonatomic, strong) UIView *pressedOverlay;
 @property (nonatomic, strong) UIImageView *glyphView;
 @property (nonatomic, strong) UIView *expandedClipView;
+@property (nonatomic, strong) UIView *listBackdropView;
+@property (nonatomic, strong) UIView *listFallbackView;
 @property (nonatomic, strong) UIView *expandedContainer;
 @property (nonatomic, assign) CGSize collapsedSize;
 @property (nonatomic, strong) UILabel *expandedTitleLabel;
@@ -273,6 +307,8 @@ typedef struct {
     clip.layer.cornerRadius = kTileCornerRadius;
     clip.layer.cornerCurve = kCACornerCurveCircular;
     clip.userInteractionEnabled = NO;
+    clip.layer.anchorPoint = CGPointMake(0, 0);
+    clip.layer.position = CGPointZero;
     self.expandedClipView = clip;
     [self.view addSubview: clip];
 
@@ -347,11 +383,23 @@ typedef struct {
     [container addSubview: footerSeparator];
 
     // Darker band behind the list rows (platter minus a constant, like the system menus).
+    // The exact (backdrop based) version is only used while the menu is settled;
+    // backdrop layers do not follow scaling/clipping, so during the grow/shrink
+    // animation a plain translucent layer of nearly the same tone is used instead.
+    UIView *listFallback = [[UIView alloc] init];
+    listFallback.translatesAutoresizingMaskIntoConstraints = NO;
+    listFallback.userInteractionEnabled = NO;
+    listFallback.backgroundColor = [UIColor colorWithWhite: 0.0 alpha: kListFallbackAlpha];
+    [container addSubview: listFallback];
+    self.listFallbackView = listFallback;
+
     BCVSubtractView *listBackdrop = [[BCVSubtractView alloc]
         initWithShift: -kListSubtract
         fallbackColor: [UIColor colorWithWhite: 0.0 alpha: kListFallbackAlpha]];
     listBackdrop.translatesAutoresizingMaskIntoConstraints = NO;
     [container addSubview: listBackdrop];
+    self.listBackdropView = listBackdrop;
+    listBackdrop.hidden = YES;
 
     // Scrollable list of VPN rows between header and footer.
     self.rowScrollView = [[UIScrollView alloc] init];
@@ -399,6 +447,11 @@ typedef struct {
         [self.rowScrollView.trailingAnchor constraintEqualToAnchor: container.trailingAnchor],
         [self.rowScrollView.topAnchor constraintEqualToAnchor: header.bottomAnchor],
         [self.rowScrollView.bottomAnchor constraintEqualToAnchor: self.footerButton.topAnchor],
+
+        [listFallback.leadingAnchor constraintEqualToAnchor: container.leadingAnchor],
+        [listFallback.trailingAnchor constraintEqualToAnchor: container.trailingAnchor],
+        [listFallback.topAnchor constraintEqualToAnchor: header.bottomAnchor],
+        [listFallback.bottomAnchor constraintEqualToAnchor: self.footerButton.topAnchor],
 
         [listBackdrop.leadingAnchor constraintEqualToAnchor: container.leadingAnchor],
         [listBackdrop.trailingAnchor constraintEqualToAnchor: container.trailingAnchor],
@@ -622,6 +675,11 @@ typedef struct {
     return CGAffineTransformMakeScale(scale, scale);
 }
 
+- (CATransform3D)bcv_collapsedTransformLayer {
+    CGFloat scale = [self bcv_collapsedTransform].a;
+    return CATransform3DMakeScale(scale, scale, 1.0);
+}
+
 - (BOOL)shouldBeginTransitionToExpandedContentModule {
     // Row count has to be fresh before returning, since CC reads
     // preferredExpandedContentHeight right after this to size the panel.
@@ -632,6 +690,11 @@ typedef struct {
     return YES;
 }
 
+- (void)bcv_setListSettled:(BOOL)settled {
+    self.listBackdropView.hidden = !settled;
+    self.listFallbackView.hidden = settled;
+}
+
 - (void)willTransitionToExpandedContentMode:(BOOL)willTransition {
     self.expanded = willTransition;
     [self.tileBackgroundView bcv_endPress];
@@ -639,69 +702,86 @@ typedef struct {
 
     CGRect tileRect = [self bcv_tileRect];
     CGRect finalRect = [self bcv_finalRect];
+    CGFloat tileScale = [self bcv_collapsedTransform].a;
+
+    CALayer *clipLayer = self.expandedClipView.layer;
+    CALayer *containerLayer = self.expandedContainer.layer;
+    CALayer *tileLayer = self.tileBackgroundView.layer;
+
+    [self bcv_setListSettled: NO];
 
     if (willTransition) {
         [self bcv_rebuildExpandedRows];
         [self.rowScrollView setContentOffset: CGPointZero animated: NO];
 
-        // Start state: the whole menu shrunk into the tile, invisible.
-        [UIView performWithoutAnimation: ^{
-            self.expandedContainer.transform = CGAffineTransformIdentity;
-            self.expandedContainer.bounds = CGRectMake(0, 0, finalRect.size.width, finalRect.size.height);
-            self.expandedContainer.layer.position = CGPointZero;
-            [self.expandedContainer layoutIfNeeded];
-            self.expandedContainer.transform = [self bcv_collapsedTransform];
-            self.expandedContainer.alpha = 0.0;
-            self.expandedClipView.frame = tileRect;
-            self.expandedClipView.layer.cornerRadius = kTileCornerRadius;
-        }];
+        // Final state goes into the model right away (no implicit animations);
+        // the grow-out-of-the-tile motion is added as explicit animations.
+        [CATransaction begin];
+        [CATransaction setDisableActions: YES];
+        containerLayer.transform = CATransform3DIdentity;
+        self.expandedContainer.bounds = CGRectMake(0, 0, finalRect.size.width, finalRect.size.height);
+        containerLayer.position = CGPointZero;
+        [self.expandedContainer layoutIfNeeded];
+        containerLayer.opacity = 1.0;
+        clipLayer.bounds = finalRect;
+        clipLayer.position = CGPointZero;
+        clipLayer.cornerRadius = kPanelCornerRadius;
+        tileLayer.opacity = 0.0;
+        [CATransaction commit];
 
-        // The menu grows out of the tile together with the platter...
-        [UIView animateWithDuration: 0.5 delay: 0 usingSpringWithDamping: 0.9 initialSpringVelocity: 0
-                            options: UIViewAnimationOptionAllowUserInteraction
-                         animations: ^{
-            self.expandedClipView.frame = finalRect;
-            self.expandedContainer.transform = CGAffineTransformIdentity;
-            self.expandedClipView.layer.cornerRadius = kPanelCornerRadius;
-        } completion: nil];
-        // ...while the tile fades out and the menu fades in.
-        [UIView animateWithDuration: 0.18 delay: 0.04 options: UIViewAnimationOptionAllowUserInteraction animations: ^{
-            self.expandedContainer.alpha = 1.0;
-        } completion: nil];
-        [UIView animateWithDuration: 0.12 delay: 0 options: UIViewAnimationOptionAllowUserInteraction animations: ^{
-            self.tileBackgroundView.alpha = 0.0;
-        } completion: nil];
+        // The whole menu (clip, content and scale) grows out of the tile as one piece.
+        BCVAnimateLayer(clipLayer, @"bounds", [NSValue valueWithCGRect: tileRect], [NSValue valueWithCGRect: finalRect], YES, 0, 0);
+        BCVAnimateLayer(clipLayer, @"cornerRadius", @(kTileCornerRadius), @(kPanelCornerRadius), YES, 0, 0);
+        BCVAnimateLayer(containerLayer, @"transform.scale", @(tileScale), @1.0, YES, 0, 0);
+        BCVAnimateLayer(containerLayer, @"opacity", @0.0, @1.0, NO, 0.18, 0.04);
+        BCVAnimateLayer(tileLayer, @"opacity", @1.0, @0.0, NO, 0.12, 0);
     } else {
-        UIViewAnimationOptions options = UIViewAnimationOptionAllowUserInteraction | UIViewAnimationOptionBeginFromCurrentState;
-        [UIView animateWithDuration: 0.35 delay: 0 usingSpringWithDamping: 1.0 initialSpringVelocity: 0
-                            options: options
-                         animations: ^{
-            self.expandedClipView.frame = tileRect;
-            self.expandedContainer.transform = [self bcv_collapsedTransform];
-            self.expandedClipView.layer.cornerRadius = kTileCornerRadius;
-        } completion: nil];
-        [UIView animateWithDuration: 0.15 delay: 0 options: options animations: ^{
-            self.expandedContainer.alpha = 0.0;
-        } completion: nil];
-        [UIView animateWithDuration: 0.2 delay: 0.05 options: options animations: ^{
-            self.tileBackgroundView.alpha = 1.0;
-        } completion: nil];
+        id clipFrom = BCVCurrentValue(clipLayer, @"bounds");
+        id cornerFrom = BCVCurrentValue(clipLayer, @"cornerRadius");
+        id scaleFrom = BCVCurrentValue(containerLayer, @"transform.scale");
+        id opacityFrom = BCVCurrentValue(containerLayer, @"opacity");
+        id tileFrom = BCVCurrentValue(tileLayer, @"opacity");
+
+        [CATransaction begin];
+        [CATransaction setDisableActions: YES];
+        clipLayer.bounds = tileRect;
+        clipLayer.position = CGPointZero;
+        clipLayer.cornerRadius = kTileCornerRadius;
+        containerLayer.transform = CATransform3DMakeScale(tileScale, tileScale, 1.0);
+        containerLayer.opacity = 0.0;
+        tileLayer.opacity = 1.0;
+        [CATransaction commit];
+
+        BCVAnimateLayer(clipLayer, @"bounds", clipFrom, [NSValue valueWithCGRect: tileRect], YES, 0, 0);
+        BCVAnimateLayer(clipLayer, @"cornerRadius", cornerFrom, @(kTileCornerRadius), YES, 0, 0);
+        BCVAnimateLayer(containerLayer, @"transform.scale", scaleFrom, @(tileScale), YES, 0, 0);
+        BCVAnimateLayer(containerLayer, @"opacity", opacityFrom, @0.0, NO, 0.15, 0);
+        BCVAnimateLayer(tileLayer, @"opacity", tileFrom, @1.0, NO, 0.2, 0.05);
     }
 }
 
 - (void)didTransitionToExpandedContentMode:(BOOL)didTransition {
+    [CATransaction begin];
+    [CATransaction setDisableActions: YES];
     if (didTransition) {
-        // Settled: show the menu at its final size, exactly.
-        self.expandedClipView.frame = [self bcv_finalRect];
-        self.expandedContainer.transform = CGAffineTransformIdentity;
+        // Settled: the menu is at its final size, exactly.
+        self.expandedClipView.layer.bounds = [self bcv_finalRect];
+        self.expandedClipView.layer.cornerRadius = kPanelCornerRadius;
+        self.expandedContainer.layer.transform = CATransform3DIdentity;
+        self.expandedContainer.layer.opacity = 1.0;
+        self.tileBackgroundView.layer.opacity = 0.0;
+        [self bcv_setListSettled: YES];
     } else {
         [self.tileBackgroundView bcv_endPress];
-        self.tileBackgroundView.alpha = 1.0;
-        self.expandedContainer.alpha = 0.0;
-        self.expandedContainer.transform = [self bcv_collapsedTransform];
-        self.expandedClipView.frame = [self bcv_tileRect];
+        self.tileBackgroundView.layer.opacity = 1.0;
+        self.expandedContainer.layer.opacity = 0.0;
+        self.expandedContainer.layer.transform = [self bcv_collapsedTransformLayer];
+        self.expandedClipView.layer.bounds = [self bcv_tileRect];
         self.expandedClipView.layer.cornerRadius = kTileCornerRadius;
         self.expandedClipView.userInteractionEnabled = NO;
+    }
+    [CATransaction commit];
+    if (!didTransition) {
         [self refreshCollapsedAppearance];
     }
 }
