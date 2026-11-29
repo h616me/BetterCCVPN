@@ -27,9 +27,11 @@ static BOOL BCVIsRussian(void) {
 //    and the system tiles).
 static const CGFloat kListSubtract = 14.0 / 255.0;   // how much darker the list area is
 static const CGFloat kListFallbackAlpha = 0.17;      // used only if the backdrop filter is unavailable
-static const CGFloat kPressedAdd = 48.0 / 255.0;     // how much lighter a held tile gets
+static const CGFloat kPressedAdd = 50.0 / 255.0;     // how much lighter a held tile gets
 static const CGFloat kPressedFallbackAlpha = 0.19;   // used only if the backdrop filter is unavailable
 static const CGFloat kTileCornerRadius = 22.0;
+static const CGFloat kPressedOutset = 1.0;           // held layer slightly overlaps the platter edge (hides its dark rim)
+static const CGFloat kPanelCornerRadius = 48.0;      // corner radius of the expanded platter (measured)
 
 static UIColor *BCVSeparatorColor(void) {
     return [UIColor colorWithWhite: 1.0 alpha: 0.22];
@@ -159,6 +161,7 @@ typedef struct {
 @property (nonatomic, strong) UIScrollView *rowScrollView;
 @property (nonatomic, strong) UIStackView *rowStack;
 @property (nonatomic, strong) UIButton *footerButton;
+@property (nonatomic, strong) UIView *footerHighlight;
 @property (nonatomic, assign) BOOL expanded;
 @end
 
@@ -197,7 +200,7 @@ typedef struct {
         initWithShift: kPressedAdd
         fallbackColor: [UIColor colorWithWhite: 1.0 alpha: kPressedFallbackAlpha]];
     self.pressedOverlay.translatesAutoresizingMaskIntoConstraints = NO;
-    self.pressedOverlay.layer.cornerRadius = kTileCornerRadius;
+    self.pressedOverlay.layer.cornerRadius = kTileCornerRadius + kPressedOutset;
     self.pressedOverlay.layer.cornerCurve = kCACornerCurveContinuous;
     self.pressedOverlay.layer.masksToBounds = YES;
     self.pressedOverlay.userInteractionEnabled = NO;
@@ -217,10 +220,10 @@ typedef struct {
         [self.tileBackgroundView.topAnchor constraintEqualToAnchor: self.view.topAnchor],
         [self.tileBackgroundView.bottomAnchor constraintEqualToAnchor: self.view.bottomAnchor],
 
-        [self.pressedOverlay.leadingAnchor constraintEqualToAnchor: self.tileBackgroundView.leadingAnchor],
-        [self.pressedOverlay.trailingAnchor constraintEqualToAnchor: self.tileBackgroundView.trailingAnchor],
-        [self.pressedOverlay.topAnchor constraintEqualToAnchor: self.tileBackgroundView.topAnchor],
-        [self.pressedOverlay.bottomAnchor constraintEqualToAnchor: self.tileBackgroundView.bottomAnchor],
+        [self.pressedOverlay.leadingAnchor constraintEqualToAnchor: self.tileBackgroundView.leadingAnchor constant: -kPressedOutset],
+        [self.pressedOverlay.trailingAnchor constraintEqualToAnchor: self.tileBackgroundView.trailingAnchor constant: kPressedOutset],
+        [self.pressedOverlay.topAnchor constraintEqualToAnchor: self.tileBackgroundView.topAnchor constant: -kPressedOutset],
+        [self.pressedOverlay.bottomAnchor constraintEqualToAnchor: self.tileBackgroundView.bottomAnchor constant: kPressedOutset],
 
         [self.glyphView.centerXAnchor constraintEqualToAnchor: self.tileBackgroundView.centerXAnchor],
         [self.glyphView.centerYAnchor constraintEqualToAnchor: self.tileBackgroundView.centerYAnchor],
@@ -299,6 +302,26 @@ typedef struct {
     self.footerButton = [UIButton buttonWithType: UIButtonTypeCustom];
     self.footerButton.translatesAutoresizingMaskIntoConstraints = NO;
     self.footerButton.backgroundColor = [UIColor clearColor];
+    // The touch highlight must follow the platter's rounded bottom corners. The
+    // footer is only 52 pt high, which is less than the corner radius, so a
+    // corner radius on the button itself would be clamped. Instead the highlight
+    // is a taller rounded view hanging off the bottom of the button, and the
+    // button clips away the part above the footer.
+    self.footerButton.clipsToBounds = YES;
+    self.footerHighlight = [[UIView alloc] init];
+    self.footerHighlight.translatesAutoresizingMaskIntoConstraints = NO;
+    self.footerHighlight.userInteractionEnabled = NO;
+    self.footerHighlight.backgroundColor = [UIColor clearColor];
+    self.footerHighlight.layer.cornerRadius = kPanelCornerRadius;
+    self.footerHighlight.layer.cornerCurve = kCACornerCurveContinuous;
+    self.footerHighlight.layer.maskedCorners = kCALayerMinXMaxYCorner | kCALayerMaxXMaxYCorner;
+    [self.footerButton addSubview: self.footerHighlight];
+    [NSLayoutConstraint activateConstraints: @[
+        [self.footerHighlight.leadingAnchor constraintEqualToAnchor: self.footerButton.leadingAnchor],
+        [self.footerHighlight.trailingAnchor constraintEqualToAnchor: self.footerButton.trailingAnchor],
+        [self.footerHighlight.bottomAnchor constraintEqualToAnchor: self.footerButton.bottomAnchor],
+        [self.footerHighlight.heightAnchor constraintEqualToConstant: kPanelCornerRadius * 2.0],
+    ]];
     [self.footerButton setAttributedTitle: [self bcv_footerTitle] forState: UIControlStateNormal];
     [self.footerButton addTarget: self action: @selector(bcv_openVPNSettings) forControlEvents: UIControlEventTouchUpInside];
     [self.footerButton addTarget: self action: @selector(bcv_rowDown:)
@@ -461,11 +484,13 @@ typedef struct {
 }
 
 - (void)bcv_rowDown:(UIButton *)sender {
-    sender.backgroundColor = [UIColor colorWithWhite: 1.0 alpha: 0.14];
+    UIView *target = (sender == self.footerButton) ? self.footerHighlight : sender;
+    target.backgroundColor = [UIColor colorWithWhite: 1.0 alpha: 0.14];
 }
 
 - (void)bcv_rowUp:(UIButton *)sender {
-    sender.backgroundColor = [UIColor clearColor];
+    UIView *target = (sender == self.footerButton) ? self.footerHighlight : sender;
+    target.backgroundColor = [UIColor clearColor];
 }
 
 - (void)bcv_rebuildExpandedRows {
