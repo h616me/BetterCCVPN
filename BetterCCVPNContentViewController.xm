@@ -30,7 +30,7 @@ static const CGFloat kListFallbackAlpha = 0.17;      // used only if the backdro
 static const CGFloat kPressedAdd = 50.0 / 255.0;     // how much lighter a held tile gets
 static const CGFloat kPressedFallbackAlpha = 0.19;   // used only if the backdrop filter is unavailable
 static const CGFloat kTileCornerRadius = 22.0;
-static const CGFloat kPressedOutset = 0.3;           // held layer slightly overlaps the platter edge (hides its dark rim)
+static const CGFloat kPressedOutset = 0.4;           // held layer slightly overlaps the platter edge (hides its dark rim)
 static const CGFloat kFooterHighlightInset = 1.0;    // keeps the footer highlight off the platter's rim
 static const CGFloat kPanelCornerRadius = 40.0;      // corner radius of the expanded platter (measured)
 
