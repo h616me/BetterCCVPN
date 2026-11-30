@@ -30,10 +30,13 @@ static const CGFloat kListFallbackAlpha = 0.17;      // used only if the backdro
 static const CGFloat kPressedAdd = 50.0 / 255.0;     // how much lighter a held tile gets
 static const CGFloat kPressedFallbackAlpha = 0.19;   // used only if the backdrop filter is unavailable
 static const CGFloat kTileCornerRadius = 22.0;
-static const CGFloat kPressedOutset = 0.3;           // held layer slightly overlaps the platter edge (hides its dark rim)
-static const CGFloat kFooterHighlightInset = 0.25;   // keeps the footer highlight off the platter's rim
-static const CGFloat kPanelCornerRadius = 32.0;      // expanded platter: continuous corner, radius 32 (fits the measured profile within 0.4 px)
-static const CGFloat kPanelCornerExtent = 49.0;      // how far a continuous radius-32 corner reaches along each edge
+static const CGFloat kPressedOutset = 0.0;           // held layer = exactly the tile (22 pt continuous, measured identical to the platter)
+static const CGFloat kPanelCornerRadius = 32.0;      // expanded platter: continuous corner, radius 32 (used for the clip window)
+static const CGFloat kFooterBottomExtra = 0.4;       // the platter ends ~0.4 pt below the module view's bottom edge
+static const CGFloat kClipMargin = 2.0;              // clip window is a little larger than the menu so nothing at the edges is cut
+// Platter corner measured from screenshots: superellipse |x/a|^n + |y/a|^n = 1 with a = 48.7 pt, n = 2.6 (fit error 0.4 px).
+static const CGFloat kPanelCornerA = 48.7;
+static const CGFloat kPanelCornerN = 2.6;
 
 static UIColor *BCVSeparatorColor(void) {
     return [UIColor colorWithWhite: 1.0 alpha: 0.22];
@@ -145,6 +148,64 @@ typedef struct {
 
 @end
 
+// Footer touch highlight drawn with the exact platter corner shape (the bottom
+// corners follow the measured superellipse) instead of relying on CALayer corner curves.
+@interface BCVFooterShapeView : UIView
+- (void)setHighlighted:(BOOL)highlighted;
+@end
+
+@implementation BCVFooterShapeView
+
++ (Class)layerClass {
+    return [CAShapeLayer class];
+}
+
+- (instancetype)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame: frame];
+    if (self) {
+        self.userInteractionEnabled = NO;
+        self.backgroundColor = [UIColor clearColor];
+        ((CAShapeLayer *)self.layer).fillColor = nil;
+    }
+    return self;
+}
+
+- (void)setHighlighted:(BOOL)highlighted {
+    ((CAShapeLayer *)self.layer).fillColor = highlighted
+        ? [UIColor colorWithWhite: 1.0 alpha: 0.14].CGColor
+        : nil;
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    CGFloat w = self.bounds.size.width;
+    CGFloat h = self.bounds.size.height;
+    CGFloat a = MIN(kPanelCornerA, MIN(w / 2.0, h));
+    const int steps = 28;
+
+    UIBezierPath *path = [UIBezierPath bezierPath];
+    [path moveToPoint: CGPointMake(0, 0)];
+    [path addLineToPoint: CGPointMake(w, 0)];
+    // Down the right side and around the bottom-right corner to the bottom edge.
+    for (int i = 0; i <= steps; i++) {
+        double theta = (M_PI / 2.0) * ((double)i / (double)steps);
+        double px = pow(cos(theta), 2.0 / kPanelCornerN);   // (a - u) / a
+        double py = pow(sin(theta), 2.0 / kPanelCornerN);   // (a - v) / a
+        [path addLineToPoint: CGPointMake(w - (CGFloat)(a * (1.0 - px)), h - (CGFloat)(a * (1.0 - py)))];
+    }
+    // Along the bottom edge and up around the bottom-left corner.
+    for (int i = steps; i >= 0; i--) {
+        double theta = (M_PI / 2.0) * ((double)i / (double)steps);
+        double px = pow(cos(theta), 2.0 / kPanelCornerN);
+        double py = pow(sin(theta), 2.0 / kPanelCornerN);
+        [path addLineToPoint: CGPointMake((CGFloat)(a * (1.0 - px)), h - (CGFloat)(a * (1.0 - py)))];
+    }
+    [path closePath];
+    ((CAShapeLayer *)self.layer).path = path.CGPath;
+}
+
+@end
+
 // Collapsed tile that reports "being held" so it can show the pressed colour.
 @interface BCVTileView : UIView
 @property (nonatomic, readonly) BOOL pressed;
@@ -191,7 +252,6 @@ typedef struct {
 @property (nonatomic, strong) UIImageView *glyphView;
 @property (nonatomic, strong) UIView *expandedClipView;
 @property (nonatomic, strong) UIView *listBackdropView;
-@property (nonatomic, strong) UIView *listFallbackView;
 @property (nonatomic, strong) UIView *expandedContainer;
 @property (nonatomic, assign) CGSize collapsedSize;
 @property (nonatomic, strong) CADisplayLink *transitionLink;
@@ -206,7 +266,7 @@ typedef struct {
 @property (nonatomic, strong) UIScrollView *rowScrollView;
 @property (nonatomic, strong) UIStackView *rowStack;
 @property (nonatomic, strong) UIButton *footerButton;
-@property (nonatomic, strong) UIView *footerHighlight;
+@property (nonatomic, strong) BCVFooterShapeView *footerHighlight;
 @property (nonatomic, assign) BOOL expanded;
 @end
 
@@ -355,25 +415,15 @@ typedef struct {
     self.footerButton = [UIButton buttonWithType: UIButtonTypeCustom];
     self.footerButton.translatesAutoresizingMaskIntoConstraints = NO;
     self.footerButton.backgroundColor = [UIColor clearColor];
-    // The touch highlight must follow the platter's rounded bottom corners. The
-    // footer is only 52 pt high, which is less than the corner radius, so a
-    // corner radius on the button itself would be clamped. Instead the highlight
-    // is a taller rounded view hanging off the bottom of the button, and the
-    // button clips away the part above the footer.
-    self.footerButton.clipsToBounds = YES;
-    self.footerHighlight = [[UIView alloc] init];
+    // The touch highlight follows the platter's bottom corners exactly (measured shape).
+    self.footerHighlight = [[BCVFooterShapeView alloc] init];
     self.footerHighlight.translatesAutoresizingMaskIntoConstraints = NO;
-    self.footerHighlight.userInteractionEnabled = NO;
-    self.footerHighlight.backgroundColor = [UIColor clearColor];
-    self.footerHighlight.layer.cornerRadius = kPanelCornerRadius - kFooterHighlightInset;
-    self.footerHighlight.layer.cornerCurve = kCACornerCurveContinuous;   // same curve as the platter
-    self.footerHighlight.layer.maskedCorners = kCALayerMinXMaxYCorner | kCALayerMaxXMaxYCorner;
     [self.footerButton addSubview: self.footerHighlight];
     [NSLayoutConstraint activateConstraints: @[
-        [self.footerHighlight.leadingAnchor constraintEqualToAnchor: self.footerButton.leadingAnchor constant: kFooterHighlightInset],
-        [self.footerHighlight.trailingAnchor constraintEqualToAnchor: self.footerButton.trailingAnchor constant: -kFooterHighlightInset],
-        [self.footerHighlight.bottomAnchor constraintEqualToAnchor: self.footerButton.bottomAnchor constant: -kFooterHighlightInset],
-        [self.footerHighlight.heightAnchor constraintEqualToConstant: kPanelCornerExtent * 2.0],
+        [self.footerHighlight.leadingAnchor constraintEqualToAnchor: self.footerButton.leadingAnchor],
+        [self.footerHighlight.trailingAnchor constraintEqualToAnchor: self.footerButton.trailingAnchor],
+        [self.footerHighlight.topAnchor constraintEqualToAnchor: self.footerButton.topAnchor],
+        [self.footerHighlight.bottomAnchor constraintEqualToAnchor: self.footerButton.bottomAnchor constant: kFooterBottomExtra],
     ]];
     [self.footerButton setAttributedTitle: [self bcv_footerTitle] forState: UIControlStateNormal];
     [self.footerButton addTarget: self action: @selector(bcv_openVPNSettings) forControlEvents: UIControlEventTouchUpInside];
@@ -388,23 +438,16 @@ typedef struct {
     [container addSubview: footerSeparator];
 
     // Darker band behind the list rows (platter minus a constant, like the system menus).
-    // The exact (backdrop based) version is only used while the menu is settled;
-    // backdrop layers do not follow scaling/clipping, so during the grow/shrink
-    // animation a plain translucent layer of nearly the same tone is used instead.
-    UIView *listFallback = [[UIView alloc] init];
-    listFallback.translatesAutoresizingMaskIntoConstraints = NO;
-    listFallback.userInteractionEnabled = NO;
-    listFallback.backgroundColor = [UIColor colorWithWhite: 0.0 alpha: kListFallbackAlpha];
-    [container addSubview: listFallback];
-    self.listFallbackView = listFallback;
-
+    // The list darkening (platter minus a constant) lives directly in the module view,
+    // below the clip window, and is simply re-framed on every animation frame. Backdrop
+    // layers cannot be scaled or clipped like normal layers, so it is never inside them.
     BCVSubtractView *listBackdrop = [[BCVSubtractView alloc]
         initWithShift: -kListSubtract
         fallbackColor: [UIColor colorWithWhite: 0.0 alpha: kListFallbackAlpha]];
-    listBackdrop.translatesAutoresizingMaskIntoConstraints = NO;
-    [container addSubview: listBackdrop];
-    self.listBackdropView = listBackdrop;
+    listBackdrop.translatesAutoresizingMaskIntoConstraints = YES;
     listBackdrop.hidden = YES;
+    [self.view insertSubview: listBackdrop belowSubview: clip];
+    self.listBackdropView = listBackdrop;
 
     // Scrollable list of VPN rows between header and footer.
     self.rowScrollView = [[UIScrollView alloc] init];
@@ -452,16 +495,6 @@ typedef struct {
         [self.rowScrollView.trailingAnchor constraintEqualToAnchor: container.trailingAnchor],
         [self.rowScrollView.topAnchor constraintEqualToAnchor: header.bottomAnchor],
         [self.rowScrollView.bottomAnchor constraintEqualToAnchor: self.footerButton.topAnchor],
-
-        [listFallback.leadingAnchor constraintEqualToAnchor: container.leadingAnchor],
-        [listFallback.trailingAnchor constraintEqualToAnchor: container.trailingAnchor],
-        [listFallback.topAnchor constraintEqualToAnchor: header.bottomAnchor],
-        [listFallback.bottomAnchor constraintEqualToAnchor: self.footerButton.topAnchor],
-
-        [listBackdrop.leadingAnchor constraintEqualToAnchor: container.leadingAnchor],
-        [listBackdrop.trailingAnchor constraintEqualToAnchor: container.trailingAnchor],
-        [listBackdrop.topAnchor constraintEqualToAnchor: header.bottomAnchor],
-        [listBackdrop.bottomAnchor constraintEqualToAnchor: self.footerButton.topAnchor],
 
         [self.rowStack.topAnchor constraintEqualToAnchor: self.rowScrollView.contentLayoutGuide.topAnchor],
         [self.rowStack.bottomAnchor constraintEqualToAnchor: self.rowScrollView.contentLayoutGuide.bottomAnchor],
@@ -554,13 +587,19 @@ typedef struct {
 }
 
 - (void)bcv_rowDown:(UIButton *)sender {
-    UIView *target = (sender == self.footerButton) ? self.footerHighlight : sender;
-    target.backgroundColor = [UIColor colorWithWhite: 1.0 alpha: 0.14];
+    if (sender == self.footerButton) {
+        [self.footerHighlight setHighlighted: YES];
+        return;
+    }
+    sender.backgroundColor = [UIColor colorWithWhite: 1.0 alpha: 0.14];
 }
 
 - (void)bcv_rowUp:(UIButton *)sender {
-    UIView *target = (sender == self.footerButton) ? self.footerHighlight : sender;
-    target.backgroundColor = [UIColor clearColor];
+    if (sender == self.footerButton) {
+        [self.footerHighlight setHighlighted: NO];
+        return;
+    }
+    sender.backgroundColor = [UIColor clearColor];
 }
 
 - (void)bcv_rebuildExpandedRows {
@@ -702,9 +741,8 @@ typedef struct {
     return YES;
 }
 
-- (void)bcv_setListSettled:(BOOL)settled {
-    self.listBackdropView.hidden = !settled;
-    self.listFallbackView.hidden = settled;
+- (void)bcv_setListVisible:(BOOL)visible {
+    self.listBackdropView.hidden = !visible;
 }
 
 #pragma mark - Grow / shrink driver
@@ -721,7 +759,10 @@ typedef struct {
 
     [CATransaction begin];
     [CATransaction setDisableActions: YES];
-    self.expandedClipView.layer.bounds = CGRectMake(0, 0, width, MAX(size.height, 1.0));
+    self.expandedClipView.layer.bounds = CGRectMake(0, 0, width + kClipMargin, MAX(size.height, 1.0) + kClipMargin);
+    CGFloat listTop = kHeaderHeight * scale;
+    CGFloat listBottom = (fin.size.height - kFooterHeight) * scale;
+    self.listBackdropView.frame = CGRectMake(0, listTop, width, MAX(listBottom - listTop, 0.0));
     self.expandedClipView.layer.position = CGPointZero;
     self.expandedClipView.layer.cornerRadius = kTileCornerRadius + (kPanelCornerRadius - kTileCornerRadius) * progress;
     self.expandedContainer.layer.transform = CATransform3DMakeScale(scale, scale, 1.0);
@@ -735,7 +776,7 @@ typedef struct {
     if (span <= 1.0) {
         return 1.0;
     }
-    CGFloat progress = (self.expandedClipView.layer.bounds.size.width - tile.size.width) / span;
+    CGFloat progress = (self.expandedClipView.layer.bounds.size.width - kClipMargin - tile.size.width) / span;
     return MIN(MAX(progress, 0.0), 1.0);
 }
 
@@ -771,9 +812,10 @@ static CGFloat BCVSpringProgress(CFTimeInterval t) {
     if (self.transitionExpanding) {
         [self bcv_applySize: [self bcv_finalRect].size];
         self.expandedContainer.layer.transform = CATransform3DIdentity;
-        [self bcv_setListSettled: YES];
+        [self bcv_setListVisible: YES];
     } else {
         [self bcv_applySize: [self bcv_tileRect].size];
+        [self bcv_setListVisible: NO];
     }
     [CATransaction commit];
 }
@@ -842,10 +884,6 @@ static CGFloat BCVSpringProgress(CFTimeInterval t) {
     CALayer *containerLayer = self.expandedContainer.layer;
     CALayer *tileLayer = self.tileBackgroundView.layer;
 
-    // The list darkening that uses a backdrop layer cannot follow scaling/clipping,
-    // so a plain translucent layer of nearly the same tone is used while animating.
-    [self bcv_setListSettled: NO];
-
     if (willTransition) {
         [self bcv_rebuildExpandedRows];
         [self.rowScrollView setContentOffset: CGPointZero animated: NO];
@@ -856,12 +894,13 @@ static CGFloat BCVSpringProgress(CFTimeInterval t) {
         containerLayer.position = CGPointZero;
         [self.expandedContainer layoutIfNeeded];
         containerLayer.opacity = 1.0;
-        tileLayer.opacity = 0.0;
+        tileLayer.opacity = 0.0;                          // tile glyph is gone at once, like the system tiles
+        [tileLayer removeAllAnimations];
         [self bcv_applySize: [self bcv_tileRect].size];   // start: the whole menu inside the tile
+        [self bcv_setListVisible: YES];
         [CATransaction commit];
 
         BCVAnimateLayer(containerLayer, @"opacity", @0.0, @1.0, NO, 0.18, 0.04);
-        BCVAnimateLayer(tileLayer, @"opacity", @1.0, @0.0, NO, 0.12, 0);
         [self bcv_startTransitionExpanding: YES startProgress: 0.0];
     } else {
         id opacityFrom = BCVCurrentValue(containerLayer, @"opacity");
@@ -904,6 +943,7 @@ static CGFloat BCVSpringProgress(CFTimeInterval t) {
         self.tileBackgroundView.layer.opacity = 1.0;
         self.expandedContainer.layer.opacity = 0.0;
         self.expandedClipView.userInteractionEnabled = NO;
+        [self bcv_setListVisible: NO];
     }
     [CATransaction commit];
     if (!didTransition) {
