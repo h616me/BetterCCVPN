@@ -29,7 +29,8 @@ static const CGFloat kListSubtract = 14.0 / 255.0;   // how much darker the list
 // Temporary switches: these three effects are turned off in this build.
 static const BOOL kEnableTileHighlight = NO;      // lighter tile while it is held
 static const BOOL kEnableFooterHighlight = NO;    // highlight of the "VPN settings..." button
-static const BOOL kEnableListDarkening = NO;      // darker band behind the VPN names
+static const BOOL kEnableListDarkening = YES;     // darker band behind the VPN names (part of the menu itself)
+static const BOOL kUseExactListTone = NO;         // fade an exact-tone backdrop over it when settled (causes a late tone change)
 static const CGFloat kListFallbackAlpha = 0.40;      // list darkening that is part of the menu itself (tuned for dark wallpapers)
 static const CGFloat kPressedAdd = 50.0 / 255.0;     // how much lighter a held tile gets
 static const CGFloat kPressedFallbackAlpha = 0.19;   // used only if the backdrop filter is unavailable
@@ -257,6 +258,7 @@ typedef struct {
 @property (nonatomic, strong) UIView *expandedClipView;
 @property (nonatomic, strong) UIView *listBackdropView;
 @property (nonatomic, strong) UIView *listInlineView;
+@property (nonatomic, strong) UIView *menuSnapshotView;
 @property (nonatomic, strong) UIView *expandedContainer;
 @property (nonatomic, assign) CGSize collapsedSize;
 @property (nonatomic, strong) CADisplayLink *transitionLink;
@@ -801,7 +803,7 @@ typedef struct {
 
 // exact = YES: the exact-tone backdrop version is shown over the inline band.
 - (void)bcv_setListExact:(BOOL)exact animated:(BOOL)animated {
-    if (!kEnableListDarkening) {
+    if (!kEnableListDarkening || (exact && !kUseExactListTone)) {
         return;
     }
     CALayer *inlineLayer = self.listInlineView.layer;
@@ -841,6 +843,60 @@ typedef struct {
 
 #pragma mark - Grow / shrink driver
 
+#pragma mark - One-piece snapshot used while growing / shrinking
+
+// While the menu grows out of the tile (and shrinks back into it) it is shown as ONE
+// picture of the fully laid-out menu (header, rows, separators, darkening, footer),
+// scaled and clipped as a whole. A single picture cannot fall apart into pieces.
+// When the motion ends, the live menu takes its place (it looks identical).
+- (void)bcv_beginSnapshotPhase {
+    CGRect fin = [self bcv_finalRect];
+    CALayer *containerLayer = self.expandedContainer.layer;
+
+    [CATransaction begin];
+    [CATransaction setDisableActions: YES];
+    containerLayer.transform = CATransform3DIdentity;
+    self.expandedContainer.bounds = CGRectMake(0, 0, fin.size.width, fin.size.height);
+    containerLayer.position = CGPointZero;
+    containerLayer.opacity = 1.0;
+    [self.expandedContainer layoutIfNeeded];
+    [CATransaction commit];
+
+    UIView *snapshot = [self.expandedContainer snapshotViewAfterScreenUpdates: YES];
+    if (!snapshot) {
+        UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize: fin.size];
+        UIImage *image = [renderer imageWithActions: ^(UIGraphicsImageRendererContext *context) {
+            [containerLayer renderInContext: context.CGContext];
+        }];
+        snapshot = [[UIImageView alloc] initWithImage: image];
+    }
+
+    [self.menuSnapshotView removeFromSuperview];
+    snapshot.userInteractionEnabled = NO;
+    snapshot.layer.anchorPoint = CGPointMake(0, 0);
+    snapshot.bounds = CGRectMake(0, 0, fin.size.width, fin.size.height);
+    snapshot.layer.position = CGPointZero;
+    snapshot.layer.minificationFilter = kCAFilterTrilinear;
+    [self.expandedClipView addSubview: snapshot];
+    self.menuSnapshotView = snapshot;
+
+    // The live menu stays hidden while the snapshot moves.
+    [CATransaction begin];
+    [CATransaction setDisableActions: YES];
+    containerLayer.opacity = 0.0;
+    [CATransaction commit];
+}
+
+- (void)bcv_endSnapshotPhaseShowingLive:(BOOL)showLive {
+    [self.menuSnapshotView removeFromSuperview];
+    self.menuSnapshotView = nil;
+    [CATransaction begin];
+    [CATransaction setDisableActions: YES];
+    self.expandedContainer.layer.transform = CATransform3DIdentity;
+    self.expandedContainer.layer.opacity = showLive ? 1.0 : 0.0;
+    [CATransaction commit];
+}
+
 // Puts clip, content scale and corner radius at the given size (0,0 anchored).
 - (void)bcv_applySize:(CGSize)size {
     CGRect tile = [self bcv_tileRect];
@@ -859,7 +915,7 @@ typedef struct {
     self.listBackdropView.frame = CGRectMake(0, listTop, width, MAX(listBottom - listTop, 0.0));
     self.expandedClipView.layer.position = CGPointZero;
     self.expandedClipView.layer.cornerRadius = kTileCornerRadius + (kPanelCornerRadius - kTileCornerRadius) * progress;
-    self.expandedContainer.layer.transform = CATransform3DMakeScale(scale, scale, 1.0);
+    self.menuSnapshotView.layer.transform = CATransform3DMakeScale(scale, scale, 1.0);
     [CATransaction commit];
 }
 
@@ -909,11 +965,11 @@ static CGFloat BCVSpringProgress(CFTimeInterval t) {
     [CATransaction setDisableActions: YES];
     if (self.transitionExpanding) {
         [self bcv_applySize: [self bcv_finalRect].size];
-        self.expandedContainer.layer.transform = CATransform3DIdentity;
     } else {
         [self bcv_applySize: [self bcv_tileRect].size];
     }
     [CATransaction commit];
+    [self bcv_endSnapshotPhaseShowingLive: self.transitionExpanding];
 }
 
 - (void)bcv_fadeInExactList {
@@ -981,41 +1037,45 @@ static CGFloat BCVSpringProgress(CFTimeInterval t) {
     [self.tileBackgroundView bcv_endPress];
     self.expandedClipView.userInteractionEnabled = willTransition;
 
-    CGRect finalRect = [self bcv_finalRect];
-    CALayer *containerLayer = self.expandedContainer.layer;
     CALayer *tileLayer = self.tileBackgroundView.layer;
 
     if (willTransition) {
         [self bcv_rebuildExpandedRows];
         [self.rowScrollView setContentOffset: CGPointZero animated: NO];
+        [self bcv_setListExact: NO animated: NO];
 
         [CATransaction begin];
         [CATransaction setDisableActions: YES];
-        self.expandedContainer.bounds = CGRectMake(0, 0, finalRect.size.width, finalRect.size.height);
-        containerLayer.position = CGPointZero;
-        [self.expandedContainer layoutIfNeeded];
-        containerLayer.opacity = 1.0;
         tileLayer.opacity = 0.0;                          // tile glyph is gone at once, like the system tiles
         [tileLayer removeAllAnimations];
-        [self bcv_applySize: [self bcv_tileRect].size];   // start: the whole menu inside the tile
         [CATransaction commit];
-        [self bcv_setListExact: NO animated: NO];
 
-        BCVAnimateLayer(containerLayer, @"opacity", @0.0, @1.0, NO, 0.18, 0.04);
+        // One picture of the whole finished menu, shrunk into the tile at the start.
+        [self bcv_beginSnapshotPhase];
+        [CATransaction begin];
+        [CATransaction setDisableActions: YES];
+        [self bcv_applySize: [self bcv_tileRect].size];
+        [CATransaction commit];
+
+        BCVAnimateLayer(self.menuSnapshotView.layer, @"opacity", @0.0, @1.0, NO, 0.18, 0.04);
         [self bcv_startTransitionExpanding: YES startProgress: 0.0];
     } else {
-        id opacityFrom = BCVCurrentValue(containerLayer, @"opacity");
         id tileFrom = BCVCurrentValue(tileLayer, @"opacity");
         CGFloat startProgress = [self bcv_currentProgress];
 
+        // Shrinking uses the same single picture (taken now if the menu was at rest).
+        if (!self.menuSnapshotView) {
+            [self bcv_beginSnapshotPhase];
+        }
+        id snapshotFrom = BCVCurrentValue(self.menuSnapshotView.layer, @"opacity");
+
         [CATransaction begin];
         [CATransaction setDisableActions: YES];
-        containerLayer.opacity = 0.0;
+        self.menuSnapshotView.layer.opacity = 0.0;
         tileLayer.opacity = 1.0;
         [CATransaction commit];
 
-        [self bcv_setListExact: NO animated: YES];
-        BCVAnimateLayer(containerLayer, @"opacity", opacityFrom, @0.0, NO, 0.15, 0);
+        BCVAnimateLayer(self.menuSnapshotView.layer, @"opacity", snapshotFrom, @0.0, NO, 0.2, 0);
         BCVAnimateLayer(tileLayer, @"opacity", tileFrom, @1.0, NO, 0.2, 0.05);
         [self bcv_startTransitionExpanding: NO startProgress: startProgress];
     }
@@ -1033,17 +1093,17 @@ static CGFloat BCVSpringProgress(CFTimeInterval t) {
                 [strongSelf bcv_finishTransition];
             }
         });
+    } else {
+        [self bcv_endSnapshotPhaseShowingLive: didTransition];
     }
 
     [CATransaction begin];
     [CATransaction setDisableActions: YES];
     if (didTransition) {
-        self.expandedContainer.layer.opacity = 1.0;
         self.tileBackgroundView.layer.opacity = 0.0;
     } else {
         [self.tileBackgroundView bcv_endPress];
         self.tileBackgroundView.layer.opacity = 1.0;
-        self.expandedContainer.layer.opacity = 0.0;
         self.expandedClipView.userInteractionEnabled = NO;
         [self bcv_setListExact: NO animated: NO];
     }
