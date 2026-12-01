@@ -26,7 +26,7 @@ static BOOL BCVIsRussian(void) {
 //    amount (both measured from the system Wi-Fi / Screen Recording menus
 //    and the system tiles).
 static const CGFloat kListSubtract = 14.0 / 255.0;   // how much darker the list area is
-static const CGFloat kListFallbackAlpha = 0.17;      // used only if the backdrop filter is unavailable
+static const CGFloat kListFallbackAlpha = 0.40;      // list darkening that is part of the menu itself (tuned for dark wallpapers)
 static const CGFloat kPressedAdd = 50.0 / 255.0;     // how much lighter a held tile gets
 static const CGFloat kPressedFallbackAlpha = 0.19;   // used only if the backdrop filter is unavailable
 static const CGFloat kTileCornerRadius = 22.0;
@@ -252,6 +252,7 @@ typedef struct {
 @property (nonatomic, strong) UIImageView *glyphView;
 @property (nonatomic, strong) UIView *expandedClipView;
 @property (nonatomic, strong) UIView *listBackdropView;
+@property (nonatomic, strong) UIView *listInlineView;
 @property (nonatomic, strong) UIView *expandedContainer;
 @property (nonatomic, assign) CGSize collapsedSize;
 @property (nonatomic, strong) CADisplayLink *transitionLink;
@@ -437,15 +438,32 @@ typedef struct {
     UIView *footerSeparator = [self bcv_makeSeparator];
     [container addSubview: footerSeparator];
 
-    // Darker band behind the list rows (platter minus a constant, like the system menus).
-    // The list darkening (platter minus a constant) lives directly in the module view,
-    // below the clip window, and is simply re-framed on every animation frame. Backdrop
-    // layers cannot be scaled or clipped like normal layers, so it is never inside them.
+    // Darker band behind the list rows.
+    // 1) The inline band is a normal translucent layer INSIDE the menu (container), so it
+    //    scales, clips and fades together with header, rows and footer from the first
+    //    frame: it is part of the panel, not a separate piece.
+    UIView *listInline = [[UIView alloc] init];
+    listInline.translatesAutoresizingMaskIntoConstraints = NO;
+    listInline.userInteractionEnabled = NO;
+    listInline.backgroundColor = [UIColor colorWithWhite: 0.0 alpha: kListFallbackAlpha];
+    [container addSubview: listInline];
+    self.listInlineView = listInline;
+    [NSLayoutConstraint activateConstraints: @[
+        [listInline.leadingAnchor constraintEqualToAnchor: container.leadingAnchor],
+        [listInline.trailingAnchor constraintEqualToAnchor: container.trailingAnchor],
+        [listInline.topAnchor constraintEqualToAnchor: header.bottomAnchor],
+        [listInline.bottomAnchor constraintEqualToAnchor: self.footerButton.topAnchor],
+    ]];
+
+    // 2) Once the menu has settled, the exact tone (platter minus a constant, like the
+    //    system menus) is faded in over it. Backdrop layers cannot be scaled or clipped,
+    //    so this one is only used when nothing is moving any more.
     BCVSubtractView *listBackdrop = [[BCVSubtractView alloc]
         initWithShift: -kListSubtract
         fallbackColor: [UIColor colorWithWhite: 0.0 alpha: kListFallbackAlpha]];
     listBackdrop.translatesAutoresizingMaskIntoConstraints = YES;
     listBackdrop.hidden = YES;
+    listBackdrop.layer.opacity = 0.0;
     [self.view insertSubview: listBackdrop belowSubview: clip];
     self.listBackdropView = listBackdrop;
 
@@ -706,6 +724,36 @@ typedef struct {
     }
 }
 
+// Size of whatever Control Center is animating for this module: our own view or one of
+// its ancestors (the first one whose animated size differs from its model size).
+- (CGSize)bcv_observedSize {
+    CGRect tile = [self bcv_tileRect];
+    CGRect fin = [self bcv_finalRect];
+    UIView *view = self.view;
+    CGSize best = CGSizeZero;
+    CGFloat bestDelta = 0.0;
+    for (int depth = 0; view && depth < 6; depth++, view = view.superview) {
+        CALayer *presentation = view.layer.presentationLayer;
+        if (!presentation) {
+            continue;
+        }
+        CGSize pres = presentation.bounds.size;
+        CGSize model = view.layer.bounds.size;
+        CGFloat delta = fabs(pres.width - model.width) + fabs(pres.height - model.height);
+        BOOL plausible = pres.width >= tile.size.width - 6.0 && pres.width <= fin.size.width + 6.0 &&
+                         model.width >= tile.size.width - 6.0 && model.width <= fin.size.width + 6.0;
+        if (plausible && delta > 1.0 && delta > bestDelta) {
+            best = pres;
+            bestDelta = delta;
+        }
+    }
+    if (bestDelta > 0.0) {
+        return best;
+    }
+    CALayer *own = self.view.layer.presentationLayer;
+    return own ? own.bounds.size : self.view.bounds.size;
+}
+
 - (CGRect)bcv_tileRect {
     CGSize tile = self.collapsedSize;
     if (tile.width <= 1 || tile.height <= 1) {
@@ -741,8 +789,41 @@ typedef struct {
     return YES;
 }
 
-- (void)bcv_setListVisible:(BOOL)visible {
-    self.listBackdropView.hidden = !visible;
+// exact = YES: the exact-tone backdrop version is shown over the inline band.
+- (void)bcv_setListExact:(BOOL)exact animated:(BOOL)animated {
+    CALayer *inlineLayer = self.listInlineView.layer;
+    CALayer *backLayer = self.listBackdropView.layer;
+    id inlineFrom = BCVCurrentValue(inlineLayer, @"opacity");
+    id backFrom = BCVCurrentValue(backLayer, @"opacity");
+    float inlineTo = exact ? 0.0f : 1.0f;
+    float backTo = exact ? 1.0f : 0.0f;
+
+    [CATransaction begin];
+    [CATransaction setDisableActions: YES];
+    if (exact) {
+        self.listBackdropView.hidden = NO;
+    }
+    inlineLayer.opacity = inlineTo;
+    backLayer.opacity = backTo;
+    [CATransaction commit];
+
+    if (animated) {
+        BCVAnimateLayer(inlineLayer, @"opacity", inlineFrom, @(inlineTo), NO, 0.25, 0);
+        BCVAnimateLayer(backLayer, @"opacity", backFrom, @(backTo), NO, 0.25, 0);
+    } else {
+        [inlineLayer removeAnimationForKey: @"bcv.opacity"];
+        [backLayer removeAnimationForKey: @"bcv.opacity"];
+    }
+
+    if (!exact) {
+        __weak BetterCCVPNContentViewController *weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            BetterCCVPNContentViewController *strongSelf = weakSelf;
+            if (strongSelf && strongSelf.listBackdropView.layer.opacity < 0.01f) {
+                strongSelf.listBackdropView.hidden = YES;
+            }
+        });
+    }
 }
 
 #pragma mark - Grow / shrink driver
@@ -782,7 +863,7 @@ typedef struct {
 
 // Spring-like ease: 0 -> 1, settles in roughly 0.4 s.
 static CGFloat BCVSpringProgress(CFTimeInterval t) {
-    const double omega = 16.0;
+    const double omega = 24.0;
     return (CGFloat)(1.0 - (1.0 + omega * t) * exp(-omega * t));
 }
 
@@ -806,18 +887,26 @@ static CGFloat BCVSpringProgress(CFTimeInterval t) {
 }
 
 - (void)bcv_finishTransition {
+    BOOL wasExpanding = self.transitionExpanding;
     [self bcv_stopTransitionLink];
+    if (wasExpanding) {
+        [self performSelector: @selector(bcv_fadeInExactList) withObject: nil afterDelay: 0.0];
+    }
     [CATransaction begin];
     [CATransaction setDisableActions: YES];
     if (self.transitionExpanding) {
         [self bcv_applySize: [self bcv_finalRect].size];
         self.expandedContainer.layer.transform = CATransform3DIdentity;
-        [self bcv_setListVisible: YES];
     } else {
         [self bcv_applySize: [self bcv_tileRect].size];
-        [self bcv_setListVisible: NO];
     }
     [CATransaction commit];
+}
+
+- (void)bcv_fadeInExactList {
+    if (self.expanded) {
+        [self bcv_setListExact: YES animated: YES];
+    }
 }
 
 - (void)bcv_tick:(CADisplayLink *)link {
@@ -826,8 +915,7 @@ static CGFloat BCVSpringProgress(CFTimeInterval t) {
     CGRect fin = [self bcv_finalRect];
     BOOL expanding = self.transitionExpanding;
 
-    CALayer *presentation = self.view.layer.presentationLayer;
-    CGSize pres = presentation ? presentation.bounds.size : self.view.bounds.size;
+    CGSize pres = [self bcv_observedSize];
 
     if (self.transitionFirstSize.width < 1.0) {
         self.transitionFirstSize = pres;
@@ -866,9 +954,9 @@ static CGFloat BCVSpringProgress(CFTimeInterval t) {
 
     BOOL done;
     if (expanding) {
-        done = (self.transitionUsesOwnClock ? t > 0.5 : (progress > 0.995 && t > 0.12)) || t > 1.2;
+        done = (self.transitionUsesOwnClock ? t > 0.35 : (progress > 0.995 && t > 0.12)) || t > 1.2;
     } else {
-        done = (self.transitionUsesOwnClock ? t > 0.5 : (progress < 0.005 && t > 0.12)) || t > 1.2;
+        done = (self.transitionUsesOwnClock ? t > 0.35 : (progress < 0.005 && t > 0.12)) || t > 1.2;
     }
     if (done) {
         [self bcv_finishTransition];
@@ -897,8 +985,8 @@ static CGFloat BCVSpringProgress(CFTimeInterval t) {
         tileLayer.opacity = 0.0;                          // tile glyph is gone at once, like the system tiles
         [tileLayer removeAllAnimations];
         [self bcv_applySize: [self bcv_tileRect].size];   // start: the whole menu inside the tile
-        [self bcv_setListVisible: YES];
         [CATransaction commit];
+        [self bcv_setListExact: NO animated: NO];
 
         BCVAnimateLayer(containerLayer, @"opacity", @0.0, @1.0, NO, 0.18, 0.04);
         [self bcv_startTransitionExpanding: YES startProgress: 0.0];
@@ -913,6 +1001,7 @@ static CGFloat BCVSpringProgress(CFTimeInterval t) {
         tileLayer.opacity = 1.0;
         [CATransaction commit];
 
+        [self bcv_setListExact: NO animated: YES];
         BCVAnimateLayer(containerLayer, @"opacity", opacityFrom, @0.0, NO, 0.15, 0);
         BCVAnimateLayer(tileLayer, @"opacity", tileFrom, @1.0, NO, 0.2, 0.05);
         [self bcv_startTransitionExpanding: NO startProgress: startProgress];
@@ -943,7 +1032,7 @@ static CGFloat BCVSpringProgress(CFTimeInterval t) {
         self.tileBackgroundView.layer.opacity = 1.0;
         self.expandedContainer.layer.opacity = 0.0;
         self.expandedClipView.userInteractionEnabled = NO;
-        [self bcv_setListVisible: NO];
+        [self bcv_setListExact: NO animated: NO];
     }
     [CATransaction commit];
     if (!didTransition) {
