@@ -26,6 +26,10 @@ static BOOL BCVIsRussian(void) {
 //    amount (both measured from the system Wi-Fi / Screen Recording menus
 //    and the system tiles).
 static const CGFloat kListSubtract = 14.0 / 255.0;   // how much darker the list area is
+// Temporary switches: these three effects are turned off in this build.
+static const BOOL kEnableTileHighlight = NO;      // lighter tile while it is held
+static const BOOL kEnableFooterHighlight = NO;    // highlight of the "VPN settings..." button
+static const BOOL kEnableListDarkening = NO;      // darker band behind the VPN names
 static const CGFloat kListFallbackAlpha = 0.40;      // list darkening that is part of the menu itself (tuned for dark wallpapers)
 static const CGFloat kPressedAdd = 50.0 / 255.0;     // how much lighter a held tile gets
 static const CGFloat kPressedFallbackAlpha = 0.19;   // used only if the backdrop filter is unavailable
@@ -445,6 +449,7 @@ typedef struct {
     UIView *listInline = [[UIView alloc] init];
     listInline.translatesAutoresizingMaskIntoConstraints = NO;
     listInline.userInteractionEnabled = NO;
+    listInline.hidden = !kEnableListDarkening;
     listInline.backgroundColor = [UIColor colorWithWhite: 0.0 alpha: kListFallbackAlpha];
     [container addSubview: listInline];
     self.listInlineView = listInline;
@@ -524,11 +529,14 @@ typedef struct {
 
 - (void)refreshCollapsedAppearance {
     // Same look whether or not a VPN is on: the tile never turns green.
-    self.pressedOverlay.alpha = self.tileBackgroundView.pressed ? 1.0 : 0.0;
+    self.pressedOverlay.alpha = (kEnableTileHighlight && self.tileBackgroundView.pressed) ? 1.0 : 0.0;
     self.glyphView.tintColor = [UIColor whiteColor];
 }
 
 - (void)bcv_applyTilePressed:(BOOL)pressed {
+    if (!kEnableTileHighlight) {
+        return;
+    }
     [UIView animateWithDuration: (pressed ? 0.14 : 0.08)
                           delay: 0
                         options: UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionAllowUserInteraction | UIViewAnimationOptionBeginFromCurrentState
@@ -606,7 +614,9 @@ typedef struct {
 
 - (void)bcv_rowDown:(UIButton *)sender {
     if (sender == self.footerButton) {
-        [self.footerHighlight setHighlighted: YES];
+        if (kEnableFooterHighlight) {
+            [self.footerHighlight setHighlighted: YES];
+        }
         return;
     }
     sender.backgroundColor = [UIColor colorWithWhite: 1.0 alpha: 0.14];
@@ -791,6 +801,9 @@ typedef struct {
 
 // exact = YES: the exact-tone backdrop version is shown over the inline band.
 - (void)bcv_setListExact:(BOOL)exact animated:(BOOL)animated {
+    if (!kEnableListDarkening) {
+        return;
+    }
     CALayer *inlineLayer = self.listInlineView.layer;
     CALayer *backLayer = self.listBackdropView.layer;
     id inlineFrom = BCVCurrentValue(inlineLayer, @"opacity");
