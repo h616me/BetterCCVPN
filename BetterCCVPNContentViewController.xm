@@ -26,9 +26,9 @@ static BOOL BCVIsRussian(void) {
 //    amount (both measured from the system Wi-Fi / Screen Recording menus
 //    and the system tiles).
 static const CGFloat kListSubtract = 14.0 / 255.0;   // how much darker the list area is
-// Temporary switches: these three effects are turned off in this build.
-static const BOOL kEnableTileHighlight = NO;      // lighter tile while it is held
-static const BOOL kEnableFooterHighlight = NO;    // highlight of the "VPN settings..." button
+// Visual effects: tile/footer press highlights and list darkening are enabled.
+static const BOOL kEnableTileHighlight = YES;     // lighter tile while it is held
+static const BOOL kEnableFooterHighlight = YES;   // highlight of the "VPN settings..." button
 static const BOOL kEnableListDarkening = YES;     // darker band behind the VPN names (part of the menu itself)
 static const BOOL kUseExactListTone = NO;         // fade an exact-tone backdrop over it when settled (causes a late tone change)
 static const CGFloat kListFallbackAlpha = 0.40;      // list darkening that is part of the menu itself (tuned for dark wallpapers)
@@ -37,7 +37,7 @@ static const CGFloat kPressedFallbackAlpha = 0.19;   // used only if the backdro
 static const CGFloat kTileCornerRadius = 22.0;
 static const CGFloat kPressedOutset = 0.0;           // held layer = exactly the tile (22 pt continuous, measured identical to the platter)
 static const CGFloat kPanelCornerRadius = 32.0;      // expanded platter: continuous corner, radius 32 (used for the clip window)
-static const CGFloat kFooterBottomExtra = 0.4;       // the platter ends ~0.4 pt below the module view's bottom edge
+static const CGFloat kFooterBottomExtra = 0.8;       // test adjustment: extend the footer highlight 0.8 pt below the button
 static const CGFloat kClipMargin = 2.0;              // clip window is a little larger than the menu so nothing at the edges is cut
 // Platter corner measured from screenshots: superellipse |x/a|^n + |y/a|^n = 1 with a = 48.7 pt, n = 2.6 (fit error 0.4 px).
 static const CGFloat kPanelCornerA = 48.7;
@@ -1034,6 +1034,11 @@ static CGFloat BCVSpringProgress(CFTimeInterval t) {
 
 - (void)willTransitionToExpandedContentMode:(BOOL)willTransition {
     self.expanded = willTransition;
+
+    // Hide the collapsed tile glyph immediately on expansion; restore it
+    // as soon as the reverse transition starts.
+    self.glyphView.hidden = willTransition;
+
     [self.tileBackgroundView bcv_endPress];
     self.expandedClipView.userInteractionEnabled = willTransition;
 
